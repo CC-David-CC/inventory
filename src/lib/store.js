@@ -1,6 +1,6 @@
 import {working} from './workspace.js';
 /**
- * Data layer on top of Puter KV. Everything lives under a handful of
+ * Data layer for the local inventory journal. Everything lives under a handful of
  * collection projections plus immutable inv:op:v1:<uuid> commits.
  * Boot and saves discover journal entries; unchanged entries are cached.
  * The journal merges session changes and recovers incomplete projections:
@@ -77,7 +77,7 @@ import {working} from './workspace.js';
  */
 
 import { uid, round2, dateStamp } from './util.js';
-import { kvGet, kvDel, kvSetConfirmed } from './cloud.js';
+import { kvGet, kvDel, kvSetConfirmed } from './project-storage.js';
 import { Persistence } from './persistence.js';
 import { DEFAULT_LOW_STOCK, mergeImport, importedStock, inventoryStats } from './inventory.js';
 import { upsertSnapshot, sameSnapshot } from './reports.js';
@@ -248,7 +248,7 @@ class Store extends EventTarget {
       this.#persistence.read(KV.takeout),
       this.#persistence.read(KV.snapshots),
       this.#persistence.read(KV.backups),
-      import.meta.env?.PROD ? working.identity : puter.auth.getUser().catch(() => null),
+      working.identity,
     ]);
     this.settings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
     this.products = Array.isArray(products) ? products.map(migrateProduct) : [];

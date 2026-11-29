@@ -1,7 +1,6 @@
 import { el, clear, append } from '../ui/dom.js';
 import { icon } from '../ui/icons.js';
 import { store } from '../lib/store.js';
-import { pendingWrites, releaseAccount } from '../lib/cloud.js';
 import { applyTheme } from '../ui/theme.js';
 import { toast } from '../ui/toast.js';
 import { confirmDialog } from '../ui/modal.js';
@@ -52,28 +51,6 @@ async function saveSettings(patch, okMessage = '') {
   }
 }
 
-export async function confirmSignOut() {
-  // Signing out clears this device's offline mirror and write queue;
-  // changes that haven't reached the cloud yet would go with it.
-  const unsynced = pendingWrites();
-  const ok = await confirmDialog({
-    title: 'Sign out?',
-    message: unsynced
-      ? `${unsynced} change${unsynced === 1 ? ' hasn’t' : 's haven’t'} synced to your Puter account yet and will be lost if you sign out now. Everything already synced stays safe.`
-      : 'Your inventory stays safe in your Puter account and will be here when you sign back in.',
-    confirmLabel: 'Sign out',
-    danger: unsynced > 0,
-  });
-  if (!ok) return;
-  // Let sign-out finish before reloading, or the reload can cut off the
-  // session teardown and come back still signed in.
-  try { await puter.auth.signOut(); } catch {}
-  // The mirror and queue hold this account's data; the next person on
-  // this browser must not browse it or replay it into their account.
-  await releaseAccount().catch(() => {});
-  location.reload();
-}
-
 export function settingsView() {
   const root = el('div.main-inner');
   renderInto(root);
@@ -103,7 +80,7 @@ function renderInto(root) {
   root.append(el('div.view-head', {},
     el('div', {},
       el('h1.view-title', {}, 'Settings'),
-      el('p.view-sub', {}, 'Appearance, data, and your account')
+      el('p.view-sub', {}, 'Appearance, stock defaults, and backups')
     )
   ));
 
@@ -275,7 +252,7 @@ function renderInto(root) {
       settingsButton('trash', 'Erase all data', 'Removes every product, location, and supplier', async () => {
         const ok = await confirmDialog({
           title: 'Erase everything?',
-          message: 'Products, locations, suppliers, and history are cleared from your inventory. A safety snapshot and recovery history stay in your account, so you can restore from this page afterwards.',
+          message: 'Products, locations, suppliers, and history are cleared from your inventory. A safety snapshot and recovery history stay in this inventory project, so you can restore from this page afterwards.',
           confirmLabel: 'Erase all data',
         });
         if (!ok) return;
@@ -311,7 +288,7 @@ function renderInto(root) {
     const snap = store.latestSnapshot();
     const snapProducts = snap?.counts?.products || 0;
     append(backupList, [
-      settingsButton('download', 'Download backup', 'One JSON file with everything in this account', async () => {
+      settingsButton('download', 'Download backup', 'Inventory records and settings. Save the project to include photos.', async () => {
         if (!store.hasData) {
           toast('Nothing to back up yet', { icon: 'info' });
           return;
@@ -355,7 +332,7 @@ function renderInto(root) {
     const made = res.exportedAt ? ` Made ${new Date(res.exportedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}.` : '';
     const ok = await confirmDialog({
       title: 'Restore this backup?',
-      message: `${describeBackup(res.data)}.${made} Everything currently in your account is replaced. A snapshot of it is kept first.`,
+      message: `${describeBackup(res.data)}.${made} Everything in the open project is replaced. A snapshot of it is kept first.`,
       confirmLabel: 'Restore',
       danger: false,
     });
@@ -371,7 +348,7 @@ function renderInto(root) {
     }
     const ok = await confirmDialog({
       title: 'Restore the snapshot?',
-      message: `Your data as it was ${timeAgo(snap.at)}, ${SNAPSHOT_REASONS[snap.reason] || 'saved automatically'}: ${describeBackup(data)}. Everything currently in your account is replaced.`,
+      message: `Your data as it was ${timeAgo(snap.at)}, ${SNAPSHOT_REASONS[snap.reason] || 'saved automatically'}: ${describeBackup(data)}. Everything in the open project is replaced.`,
       confirmLabel: 'Restore',
       danger: false,
     });
@@ -391,26 +368,7 @@ function renderInto(root) {
     }
   }
 
-  /* Account: inside a Puter app window the platform owns the session, so
-     offering sign-out would break the host — hide it there. */
-  const username = store.user?.username;
-  const isPuterApp = import.meta.env?.PROD || typeof puter !== 'undefined' && puter.env === 'app';
-  root.append(
-    el('h2.section-title', {}, 'Account'),
-    el('div.settings-list', {},
-      el('div.settings-row.row-stacks', {},
-        el('span.user-avatar', {}, (username || 'P').charAt(0).toUpperCase()),
-        el('div.grow', {},
-          el('div.title', {}, username || 'Puter user'),
-          el('div.sub', {}, isPuterApp ? 'Signed in with Puter' : 'Signed in with Puter cloud storage')
-        ),
-        !isPuterApp && el('button.btn.btn-secondary', { onclick: confirmSignOut }, 'Sign out')
-      )
-    ),
-    el('p.small.muted', { style: { margin: '18px 4px' } },
-      'Inventory stores everything in your own Puter account. Powered by ',
-      el('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener' }, 'Puter'), '.')
-  );
+
 }
 
 function settingsButton(ic, title, sub, onclick, { danger = false } = {}) {

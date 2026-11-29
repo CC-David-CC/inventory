@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { beforeEach, expect, it, vi } from 'vitest';
 import { store } from '../src/lib/store.js';
+import { working } from '../src/lib/workspace.js';
 import { openBulkEditForm } from '../src/ui/bulkform.js';
 
 vi.mock('../src/ui/modal.js', () => ({
@@ -12,19 +13,10 @@ vi.mock('../src/ui/modal.js', () => ({
 vi.mock('../src/ui/toast.js', () => ({ toast: vi.fn() }));
 
 beforeEach(async () => {
-  const data = new Map();
-  vi.stubGlobal('puter', {
-    auth: { getUser: async () => ({ username: 'tester' }) },
-    kv: {
-      list: async (prefix) => [...data.keys()].filter((key) => key.startsWith(prefix.replace(/\*$/, ''))),
-      get: async (key) => data.get(key) ?? null,
-      set: async (key, value) => data.set(key, structuredClone(value)),
-    },
-  });
+  working.prepare({ displayName: 'tester', owner: 'tester' }, [], new Map());
   document.body.replaceChildren();
   await store.init();
 });
-afterEach(() => vi.unstubAllGlobals());
 
 it('submits a decimal threshold for a mixed selection and rounds it per product', async () => {
   const beans = await store.addProduct({ name: 'Beans', unit: 'kg' });

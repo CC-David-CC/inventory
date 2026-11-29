@@ -9,7 +9,7 @@
  * order causally later edits ahead of earlier ones without relying on wall time.
  * Do not compact/delete this journal without a coordinated checkpoint protocol.
  */
-import { kvGet, kvSet, kvDel, kvList } from './cloud.js';
+import { kvGet, kvSet, kvDel, kvList } from './project-storage.js';
 
 export const OP_PREFIX = 'inv:op:v1:';
 const clone = (v) => v === undefined ? undefined : JSON.parse(JSON.stringify(v));

@@ -3,12 +3,8 @@ import { icon } from './icons.js';
 import { store } from '../lib/store.js';
 import { onOrderQty, reorderAlerts } from '../lib/reorder.js';
 import { demandRates } from '../lib/demand.js';
-import { wipeSampleData } from '../lib/sample.js';
-import { openOnboarding } from './onboarding.js';
 import { openProductForm } from './productform.js';
 import { initPalette, openPalette } from './palette.js';
-import { confirmDialog } from './modal.js';
-import { toast } from './toast.js';
 import { openModal } from './modal.js';
 import { dashboardView } from '../views/dashboard.js';
 import { productsView } from '../views/products.js';
@@ -20,7 +16,7 @@ import { historyView } from '../views/history.js';
 import { reportsView } from '../views/reports.js';
 import { suppliersView } from '../views/suppliers.js';
 import { locationsView } from '../views/locations.js';
-import { settingsView, confirmSignOut } from '../views/settings.js';
+import { settingsView } from '../views/settings.js';
 
 /**
  * Every route shows in the desktop sidebar. `tab: true` also earns a
@@ -59,41 +55,10 @@ const ROUTES = [
 ];
 
 export function mountShell(appRoot) {
-  const sampleBanner = el('div');
   const viewWrap = el('div');
   /* tabindex -1: navigation moves focus here — see renderRoute. */
-  const main = el('main.main', { id: 'main', tabindex: -1 }, sampleBanner, viewWrap);
+  const main = el('main.main', { id: 'main', tabindex: -1 }, viewWrap);
   let currentView = null;
-
-  /* Sample-data banner: always visible while exploring, one-tap wipe. */
-  function renderSampleBanner() {
-    clear(sampleBanner);
-    if (import.meta.env.PROD || !store.settings.sampleData) return;
-    sampleBanner.append(el('div.main-inner', {}, el('div.sample-banner', {},
-      el('span.sample-banner-ic', { html: icon('sparkle', 14, 2.2) }),
-      el('span.grow', {}, 'Sample data: explore freely, nothing here is yours'),
-      el('button', {
-        onclick: async () => {
-          const ok = await confirmDialog({
-            title: 'Start fresh?',
-            message: 'All sample data is removed and you set up your own inventory from scratch.',
-            confirmLabel: 'Wipe sample data',
-          });
-          if (!ok) return;
-          try {
-            await wipeSampleData(store);
-          } catch (err) {
-            console.error(err);
-            toast('Couldn’t wipe. Check your connection', { icon: 'wifiOff' });
-            return;
-          }
-          openOnboarding();
-        },
-      }, 'Start fresh')
-    )));
-  }
-  store.addEventListener('change', renderSampleBanner);
-  renderSampleBanner();
 
   function routeFor(hash) {
     const clean = (hash || '#/').split('?')[0];
@@ -141,8 +106,7 @@ export function mountShell(appRoot) {
   }
 
   /* Sidebar (desktop) */
-  const username = store.user?.username || 'Puter user';
-  const isPuterApp = import.meta.env?.PROD || typeof puter !== 'undefined' && puter.env === 'app';
+  const username = store.user?.username || 'WebOS user';
   const sidebarNav = el('div', { style: { display: 'contents' } });
   const isMac = /Mac|iP/.test(navigator.platform || '');
   const sidebar = el('nav.sidebar', { 'aria-label': 'Main navigation' },
@@ -166,13 +130,7 @@ export function mountShell(appRoot) {
     }, ' New product'),
     el('div.sidebar-user', {},
       el('span.user-avatar', {}, username.charAt(0).toUpperCase()),
-      el('span.name', { title: username }, username),
-      !isPuterApp && el('button.icon-btn', {
-        html: icon('logout', 18, 2),
-        'aria-label': 'Sign out',
-        title: 'Sign out',
-        onclick: confirmSignOut,
-      })
+      el('span.name', { title: username }, username)
     )
   );
 

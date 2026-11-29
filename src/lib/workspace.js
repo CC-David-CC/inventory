@@ -2,6 +2,8 @@ const journal=new Map(),images=new Map();
 export const working={
   identity:null,
   prepare(identity,rows,files){
+    journal.clear();
+    images.clear();
     this.identity={username:identity.displayName,uuid:identity.owner};
     for(const pair of rows){
       if(!Array.isArray(pair)||pair.length!==2||typeof pair[0]!=='string'||!pair[0].startsWith('inv:')||journal.has(pair[0]))

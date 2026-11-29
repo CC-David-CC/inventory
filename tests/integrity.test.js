@@ -1,7 +1,6 @@
-import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { store } from '../src/lib/store.js';
-import { kvSet, kvGet, flushQueue, initSync, pendingWrites, syncEvents, lastSyncError } from '../src/lib/cloud.js';
-import { __resetMemoryState, queueGet } from '../src/lib/offline.js';
+import { working } from '../src/lib/workspace.js';
 import { OP_PREFIX, Persistence } from '../src/lib/persistence.js';
 
 const Store = store.constructor;
@@ -9,28 +8,27 @@ const db = new Map();
 const copy = (v) => v == null ? v : JSON.parse(JSON.stringify(v));
 let rejectWrite, rejectRead, writes, onSet;
 const fresh = async () => { const s = new Store(); await s.init(); return s; };
-beforeEach(async () => {
-  db.clear(); __resetMemoryState();
+beforeEach(() => {
+  db.clear();
   rejectWrite = rejectRead = () => false;
   writes = []; onSet = null;
-  vi.stubGlobal('navigator', { onLine: true });
-  vi.stubGlobal('puter', {
-    auth: { getUser: async () => ({ username: 'tester' }) },
-    kv: {
-      get: async (key) => { if (rejectRead(key)) throw new Error('Read rejected'); return copy(db.get(key) ?? null); },
-      set: async (key, value) => {
-        writes.push(key);
-        if (rejectWrite(key)) throw new Error('Write rejected');
-        if (onSet) await onSet(key, value);
-        db.set(key, copy(value)); return true;
-      },
-      del: async (key) => { if (rejectWrite(key)) throw new Error('Delete rejected'); db.delete(key); return true; },
-      list: async (pattern) => [...db.keys()].filter((key) => key.startsWith(pattern.replace(/\*$/, ''))),
-    },
-  });
-  await initSync();
+  working.identity = { username: 'tester' };
+  working.read = async (key) => {
+    if (rejectRead(key)) throw new Error('Read rejected');
+    return copy(db.get(key) ?? null);
+  };
+  working.write = async (key, value) => {
+    writes.push(key);
+    if (rejectWrite(key)) throw new Error('Write rejected');
+    if (onSet) await onSet(key, value);
+    db.set(key, copy(value));
+  };
+  working.remove = async (key) => {
+    if (rejectWrite(key)) throw new Error('Delete rejected');
+    db.delete(key);
+  };
+  working.list = async (prefix) => [...db].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value: copy(value) }));
 });
-afterEach(async () => { await initSync(); vi.unstubAllGlobals(); });
 
 describe('#34 independent session writes', () => {
   it('does not apply the first journal commit twice when it arrives during initialization', async () => {
@@ -74,20 +72,6 @@ describe('#34 independent session writes', () => {
     expect(loaded.activity.filter((row) => row.kind === 'add' || row.kind === 'remove')).toHaveLength(2);
   });
 
-  it('merges offline replay with newer cloud movements, without replaying a movement twice', async () => {
-    const a = await fresh();
-    const p = await a.addProduct({ name: 'A', quantity: 10 });
-    const b = await fresh();
-    await b.adjustStock(p.id, { delta: 5 });
-    navigator.onLine = false;
-    await a.adjustStock(p.id, { delta: -2 });
-    navigator.onLine = true;
-    await flushQueue(); await flushQueue();
-    const loaded = await fresh();
-    expect(loaded.productById(p.id).quantity).toBe(13);
-    expect(loaded.activity.filter((row) => row.kind === 'remove')).toHaveLength(1);
-  });
-
   it('preserves products created concurrently in an empty account', async () => {
     const a = await fresh(), b = await fresh();
     await Promise.all([a.addProduct({ name: 'A', quantity: 2 }), b.addProduct({ name: 'B', quantity: 3 })]);
@@ -118,7 +102,6 @@ describe('#34 independent session writes', () => {
     const b = await fresh();
     await a.adjustStock(p.id, { delta: -5 });
     await b.adjustStock(p.id, { delta: 2 });
-    __resetMemoryState();
     const loaded = await fresh();
     expect(loaded.productById(p.id).quantity).toBe(2);
     expect(Object.values(loaded.productById(p.id).lots).flat()).toEqual([{ date: '', qty: 2 }]);
@@ -137,24 +120,6 @@ describe('#34 independent session writes', () => {
 });
 
 describe('#35 receipt recovery', () => {
-  it('replays an acknowledged-late receipt with the same commit id exactly once', async () => {
-    const s = await fresh();
-    const p = await s.addProduct({ name: 'Delivery', quantity: 0 });
-    const order = await s.placeOrder({ lines: [{ productId: p.id, qty: 5 }] });
-    onSet = async (key, value) => {
-      if (!key.startsWith(OP_PREFIX)) return;
-      db.set(key, copy(value));
-      onSet = null;
-      throw new TypeError('Response lost after the server committed');
-    };
-    await s.receiveOrder(order.id);
-    expect(pendingWrites()).toBeGreaterThan(0);
-    await flushQueue(); await flushQueue();
-    __resetMemoryState();
-    const loaded = await fresh();
-    expect(loaded.productById(p.id).quantity).toBe(5);
-    expect(loaded.activity.filter((e) => e.kind === 'add')).toHaveLength(1);
-  });
   it.each(['inv:products:v2', 'inv:orders:v1', 'inv:activity:v1'])('recovers the entire receipt after %s rejects', async (key) => {
     const s = await fresh();
     const p = await s.addProduct({ name: 'Delivery', quantity: 0 });
@@ -162,7 +127,6 @@ describe('#35 receipt recovery', () => {
     rejectWrite = (k) => k === key;
     await expect(s.receiveOrder(order.id)).rejects.toThrow(/recorded/);
     rejectWrite = () => false;
-    __resetMemoryState();
     const loaded = await fresh();
     expect(loaded.productById(p.id).quantity).toBe(5);
     expect(loaded.orderById(order.id)).toMatchObject({ status: 'received', lines: [{ received: 5 }] });
@@ -182,30 +146,6 @@ describe('#35 receipt recovery', () => {
     rejectWrite = () => false;
     await s.receiveOrder(order.id);
     expect((await fresh()).productById(p.id).quantity).toBe(5);
-  });
-});
-
-describe('#36 rejected offline writes', () => {
-  it('retains an API-rejected value and reports only successful siblings', async () => {
-    await kvSet('a', 10);
-    navigator.onLine = false;
-    await kvSet('a', 7); await kvSet('b', 2);
-    navigator.onLine = true;
-    rejectWrite = (key) => key === 'a';
-    const success = vi.fn(); syncEvents.addEventListener('flushed', success);
-    try {
-      expect(await flushQueue()).toBe(1);
-      expect(pendingWrites()).toBe(1);
-      expect((await queueGet('a')).value).toBe(7);
-      expect(lastSyncError()).toBeInstanceOf(Error);
-      expect(success).not.toHaveBeenCalled();
-      expect(await kvGet('a')).toBe(7);
-      rejectWrite = () => false;
-      expect(await flushQueue()).toBe(1);
-      expect(pendingWrites()).toBe(0);
-      expect(db.get('a')).toBe(7);
-      expect(success).toHaveBeenCalledOnce();
-    } finally { syncEvents.removeEventListener('flushed', success); }
   });
 });
 
@@ -247,14 +187,13 @@ describe('#37 fulfillable kit sales', () => {
 });
 
 describe('#38 required safety snapshots', () => {
-  it.each(['payload', 'manifest', 'archive', 'missing archive', 'offline'])('preserves inventory when the %s cannot be saved/read', async (failure) => {
+  it.each(['payload', 'manifest', 'archive', 'missing archive'])('preserves inventory when the %s cannot be saved/read', async (failure) => {
     const s = await fresh();
     await s.addProduct({ name: 'Only inventory', quantity: 100 });
     if (failure === 'archive' || failure === 'missing archive') {
       s.archives = [{ month: '2020-01', count: 1 }];
       rejectRead = (k) => failure === 'archive' && k === 'inv:activity:v1:2020-01';
     }
-    if (failure === 'offline') navigator.onLine = false;
     rejectWrite = (k) => failure === 'payload' ? k.startsWith('inv:backup:') : failure === 'manifest' && k === 'inv:backups:v1';
     writes.length = 0;
     await expect(s.wipeAll()).rejects.toThrow(/safety snapshot/);

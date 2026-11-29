@@ -1,6 +1,6 @@
 import {working} from './workspace.js';
 /**
- * Product photos, stored in the user's own Puter drive.
+ * Product photos packed with the editable inventory file.
  *
  * The product record keeps only a path, so `inv:products:v2` stays a
  * small, fast KV value. Pictures are downscaled and re-encoded to WebP
@@ -14,8 +14,7 @@ import {working} from './workspace.js';
 
 const DIR = 'inventory/images';
 
-/** The Puter filesystem, or null when it isn't available. */
-const fs = () => import.meta.env?.PROD ? working.photos : (typeof puter !== 'undefined' && puter?.fs ? puter.fs : null);
+const fs = () => working.photos;
 
 export const photosSupported = () => !!fs();
 
