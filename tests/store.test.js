@@ -1451,6 +1451,17 @@ describe('transferMany', () => {
     expect(store.activity).toHaveLength(before - 2);
   });
 
+  it('undoes consecutive legs of the same batch in reverse order', async () => {
+    const { shelf, back, a } = await shelves();
+    const front = await store.addLocation({ name: 'Front' });
+    const token = await store.transferMany([
+      { productId: a.id, from: back.id, to: shelf.id, qty: 5 },
+      { productId: a.id, from: shelf.id, to: front.id, qty: 5 },
+    ]);
+    await store.undoTransfers(token);
+    expect(store.productById(a.id).stock).toEqual({ [back.id]: 20 });
+  });
+
   it('carries dated lots both ways', async () => {
     const shelf = await store.addLocation({ name: 'Shelf' });
     const back = await store.addLocation({ name: 'Back' });

@@ -5,6 +5,7 @@ import { validateLocationLedger } from '../src/lib/project-ledger.js';
 it('scopes one transfer to either local calendar and converts only the report value', () => {
   const time = Date.parse('2026-12-01T00:30:00Z');
   const west = { id: 'west', ...locationProfile({ timeZone: 'America/Los_Angeles' }) };
+  expect(locationProfile(locationProfile({ currency: 'USD', rateBase: 'USD' })).currency).toBe('USD');
   const east = { id: 'east', ...locationProfile({ timeZone: 'Asia/Tokyo', currency: 'JPY', rateBase: 'USD', rate: 150 }) };
   const move = {
     id: 'move', at: time, transfer: true, kind: 'move', productId: 'item', moved: 2, unit: 'each',

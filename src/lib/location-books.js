@@ -14,7 +14,7 @@ export function locationProfile({ timeZone = '', currency = '', rate = null, rat
     catch { throw Error('That time zone is not recognized.'); }
   }
   if (currency && !codes.has(currency)) throw Error('Unsupported reporting currency.');
-  if (currency && currency !== rateBase) {
+  if (currency && rateBase && currency !== rateBase) {
     if (!codes.has(rateBase) || typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0 || rate > 1e9) {
       throw Error('Enter a positive conversion rate from the inventory currency.');
     }

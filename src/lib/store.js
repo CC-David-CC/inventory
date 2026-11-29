@@ -1699,7 +1699,7 @@ class Store extends EventTarget {
       throw new Error('A transfer in this replenishment has already been corrected.');
     }
     const now = Date.now();
-    for (const move of token.moves) {
+    for (const move of [...token.moves].reverse()) {
       const p = this.productById(move.productId);
       if (!p) throw new Error('The moved product is no longer available.');
       const fromKey = move.from || UNASSIGNED;
