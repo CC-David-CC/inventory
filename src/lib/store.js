@@ -1,3 +1,4 @@
+import {working} from './workspace.js';
 /**
  * Data layer on top of Puter KV. Everything lives under a handful of
  * collection projections plus immutable inv:op:v1:<uuid> commits.
@@ -247,7 +248,7 @@ class Store extends EventTarget {
       this.#persistence.read(KV.takeout),
       this.#persistence.read(KV.snapshots),
       this.#persistence.read(KV.backups),
-      puter.auth.getUser().catch(() => null),
+      import.meta.env?.PROD ? working.identity : puter.auth.getUser().catch(() => null),
     ]);
     this.settings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
     this.products = Array.isArray(products) ? products.map(migrateProduct) : [];

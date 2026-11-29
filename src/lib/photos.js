@@ -1,3 +1,4 @@
+import {working} from './workspace.js';
 /**
  * Product photos, stored in the user's own Puter drive.
  *
@@ -14,7 +15,7 @@
 const DIR = 'inventory/images';
 
 /** The Puter filesystem, or null when it isn't available. */
-const fs = () => (typeof puter !== 'undefined' && puter?.fs ? puter.fs : null);
+const fs = () => import.meta.env?.PROD ? working.photos : (typeof puter !== 'undefined' && puter?.fs ? puter.fs : null);
 
 export const photosSupported = () => !!fs();
 

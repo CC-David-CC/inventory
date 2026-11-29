@@ -1,3 +1,4 @@
+import {working} from './workspace.js';
 /**
  * The store's gate to Puter KV, made offline-tolerant:
  *
@@ -74,6 +75,7 @@ const copyValue = (value) => value === undefined ? undefined : JSON.parse(JSON.s
 
 /** A safety copy must reach the cloud, not just the offline queue. */
 export async function kvSetConfirmed(key, value) {
+  if(import.meta.env?.PROD) return working.write(key,value);
   if (isOffline()) throw new Error('Connect to save a safety snapshot');
   const before = await queueGet(key);
   await chainWrite(key, async () => {
@@ -87,6 +89,7 @@ export async function kvSetConfirmed(key, value) {
 
 /** Immutable operation entries, including changes still on this device. */
 export async function kvList(prefix, knownRows = []) {
+  if(import.meta.env?.PROD) return working.list(prefix);
   const mirrorKey = `list:${prefix}`;
   let rows;
   try {
@@ -116,6 +119,7 @@ export async function kvList(prefix, knownRows = []) {
 /* ---------- Reads ---------- */
 
 export async function kvGet(key) {
+  if(import.meta.env?.PROD) return working.read(key);
   let value;
   try {
     value = await puter.kv.get(key);
@@ -167,6 +171,7 @@ const supersedes = (current, before, chain) => current
   && (current.id === before?.id || current.id === chain.queuedId);
 
 export async function kvSet(key, value) {
+  if(import.meta.env?.PROD) return working.write(key,value);
   value = copyValue(value);
   // The mirror holds the local truth first: even if everything after
   // this fails, an offline reload still shows what the user just did.
@@ -217,6 +222,7 @@ async function sendSet(key, value, before, chain) {
 }
 
 export async function kvDel(key) {
+  if(import.meta.env?.PROD) return working.remove(key);
   await cachePut(key, null).catch(() => {});
   if (isOffline()) {
     await queuePut(key, null, { del: true });

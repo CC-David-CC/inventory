@@ -394,7 +394,7 @@ function renderInto(root) {
   /* Account: inside a Puter app window the platform owns the session, so
      offering sign-out would break the host — hide it there. */
   const username = store.user?.username;
-  const isPuterApp = typeof puter !== 'undefined' && puter.env === 'app';
+  const isPuterApp = import.meta.env?.PROD || typeof puter !== 'undefined' && puter.env === 'app';
   root.append(
     el('h2.section-title', {}, 'Account'),
     el('div.settings-list', {},

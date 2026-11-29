@@ -68,7 +68,7 @@ export function mountShell(appRoot) {
   /* Sample-data banner: always visible while exploring, one-tap wipe. */
   function renderSampleBanner() {
     clear(sampleBanner);
-    if (!store.settings.sampleData) return;
+    if (import.meta.env.PROD || !store.settings.sampleData) return;
     sampleBanner.append(el('div.main-inner', {}, el('div.sample-banner', {},
       el('span.sample-banner-ic', { html: icon('sparkle', 14, 2.2) }),
       el('span.grow', {}, 'Sample data: explore freely, nothing here is yours'),
@@ -142,7 +142,7 @@ export function mountShell(appRoot) {
 
   /* Sidebar (desktop) */
   const username = store.user?.username || 'Puter user';
-  const isPuterApp = typeof puter !== 'undefined' && puter.env === 'app';
+  const isPuterApp = import.meta.env?.PROD || typeof puter !== 'undefined' && puter.env === 'app';
   const sidebarNav = el('div', { style: { display: 'contents' } });
   const isMac = /Mac|iP/.test(navigator.platform || '');
   const sidebar = el('nav.sidebar', { 'aria-label': 'Main navigation' },

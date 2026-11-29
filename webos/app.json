@@ -1,0 +1,8 @@
+{
+  "id": "inventory",
+  "name": "Inventory",
+  "entry": "index.mjs",
+  "extension": ".stockroom",
+  "schema": "inventory/1",
+  "scopedStorage": true
+}
