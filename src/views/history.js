@@ -16,6 +16,7 @@ import { formatQty, formatMoney, round2, downloadFile, dateStamp, debounce } fro
 import { formatQtyIn, unitLabel } from '../lib/units.js';
 import { openStockForm } from '../ui/stockform.js';
 import { toast } from '../ui/toast.js';
+import { confirmDialog } from '../ui/modal.js';
 
 const KIND_CHIPS = [{ key: '', label: 'All' }, ...ACTIVITY_KINDS];
 const REASON_KEYS = ['unspecified', ...REMOVAL_REASONS.map((r) => r.key)];
@@ -312,7 +313,7 @@ export function historyView() {
       ? `sold at ${money(a.price)} per ${unitLabel(a.unit, 1)}`
         + (units > 1 ? ` · ${money(round2(Number(a.price) * units))} total` : '')
       : null;
-    return el(live ? 'button.item-row' : 'div.item-row', {
+    const row = el(live ? 'button.item-row' : 'div.item-row', {
       type: live ? 'button' : null,
       onclick: live ? () => openStockForm(a.productId) : null,
     },
@@ -325,6 +326,33 @@ export function historyView() {
         `${a.delta > 0 ? '+' : ''}${formatQtyIn(a.delta, a.unit)}`) : null,
       el('span.small.muted', { style: { whiteSpace: 'nowrap' } }, time)
     );
+    if (!live || !a.transfer) return row;
+    return el('div', {}, row, el('button.btn.btn-ghost', {
+      type: 'button', onclick: () => returnStock(a),
+    }, 'Correct transfer'));
+  }
+
+  async function returnStock(entry) {
+    try {
+      const { qty, left, from, to, product } = await store.previewTransferCorrection(entry.id);
+      if (!qty) {
+        toast('No stock from this transfer is available to return.', { icon: 'info' });
+        return;
+      }
+      const quantity = `${formatQtyIn(qty, product.unit)} ${unitLabel(product.unit, qty)}`;
+      const explanation = qty < left ? ' Only the available stock from this transfer will return.' : '';
+      const confirmed = await confirmDialog({
+        title: 'Correct transfer',
+        message: `Return ${quantity} from ${store.locationName(from)} to ${store.locationName(to)}?${explanation}`,
+        confirmLabel: 'Return stock', danger: false,
+      });
+      if (confirmed) {
+        await store.correctTransfer(entry.id, qty);
+        toast('Transfer correction recorded', { icon: 'move' });
+      }
+    } catch (error) {
+      toast(error.message || 'Couldn’t correct this transfer.', { icon: 'info' });
+    }
   }
 
   /** "Load older" / retention note under the list. */

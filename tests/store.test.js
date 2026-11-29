@@ -1478,6 +1478,15 @@ describe('transferMany', () => {
     expect(store.productById(product.id).lots[shelf.id]).toEqual([{ date: expiry, qty: 1 }, { date: otherExpiry, qty: 10 }]);
     expect(store.productById(product.id).lots[back.id]).toEqual([{ date: expiry, qty: 2 }]);
     expect(store.activity.find(({ id }) => id === token.activityIds[0]).movedLots).toEqual([{ date: expiry, qty: 4 }]);
+    const [original] = token.activityIds;
+    expect(await store.previewTransferCorrection(original)).toMatchObject({ qty: 1, left: 4 });
+    const correction = await store.correctTransfer(original, 1);
+    expect(correction).toMatchObject({ correctsTransferId: original, moved: 1, movedLots: [{ date: expiry, qty: 1 }] });
+    await store.init();
+    expect(await store.previewTransferCorrection(original)).toMatchObject({ qty: 0, left: 3 });
+    await expect(store.correctTransfer(original, 1)).rejects.toThrow(/No stock/);
+    expect(store.productById(product.id).lots[shelf.id]).toEqual([{ date: otherExpiry, qty: 10 }]);
+    expect(store.productById(product.id).lots[back.id]).toEqual([{ date: expiry, qty: 3 }]);
   });
 });
 

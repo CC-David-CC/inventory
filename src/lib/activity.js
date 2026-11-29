@@ -86,7 +86,10 @@ export function activityLabel(a) {
     case 'add': return `Received${at}, now ${qty} on hand`;
     case 'remove': return `${removalVerb(a.reason)}${at}, now ${qty} on hand`;
     case 'recount': return `Recounted${at} to ${qty}`;
-    case 'move': return `Moved ${formatQtyIn(a.moved, a.unit)} ${unitLabel(a.unit, a.moved)} from ${a.locationName} to ${a.toLocationName}`;
+    case 'move': {
+      const verb = a.correctsTransferId ? 'Returned' : 'Moved';
+      return `${verb} ${formatQtyIn(a.moved, a.unit)} ${unitLabel(a.unit, a.moved)} from ${a.locationName} to ${a.toLocationName}`;
+    }
     case 'create': return 'Product added';
     case 'archive': return group ? 'Archived together' : 'Product archived';
     case 'restore': return group ? 'Restored together' : 'Product restored';

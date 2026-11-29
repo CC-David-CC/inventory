@@ -1593,6 +1593,7 @@ class Store extends EventTarget {
       name: p.name,
       unit: normalizeUnit(p.unit),
       moved,
+      transfer: true,
       ...(movedLots ? { movedLots } : {}),
       quantity: p.quantity,
       locationId: fromKey || null,
@@ -1655,6 +1656,7 @@ class Store extends EventTarget {
         name: p.name,
         unit: normalizeUnit(p.unit),
         moved,
+        transfer: true,
         ...(movedLots ? { movedLots } : {}),
         quantity: p.quantity,
         locationId: fromKey || null,
@@ -1683,6 +1685,11 @@ class Store extends EventTarget {
 
   async #undoTransfers(token) {
     if (!token?.moves?.length) return;
+    const history = await this.#transferHistory();
+    if (token.activityIds.some((id) => !history.some((entry) => entry.id === id)
+      || history.some((entry) => entry.correctsTransferId === id))) {
+      throw new Error('A transfer in this replenishment has already been corrected.');
+    }
     const now = Date.now();
     for (const move of token.moves) {
       const p = this.productById(move.productId);
@@ -1709,6 +1716,62 @@ class Store extends EventTarget {
     await this.#retractActivity(token.activityIds);
     this.#emit();
     await this.#saveStock();
+  }
+
+  async #transferHistory() {
+    return mergeEntries(this.activity, this.#overflow, ...Object.values(await this.loadAllArchives()));
+  }
+
+  /** Compute the still-reversible stock using the original transfer and its corrections. */
+  async previewTransferCorrection(id) {
+    const history = await this.#transferHistory();
+    const original = history.find((entry) => entry.id === id && entry.kind === 'move' && entry.transfer);
+    if (!original) throw new Error('This transfer has no recorded stock details.');
+    const product = this.productById(original.productId);
+    const from = original.toLocationId || UNASSIGNED;
+    const to = original.locationId || UNASSIGNED;
+    if (!product || normalizeUnit(product.unit) !== original.unit || (from && !this.locationById(from))
+      || (to && !this.locationById(to)) || Boolean(original.movedLots) !== Boolean(product.trackExpiry)) {
+      throw new Error('The product, unit, tracking or location has changed since this transfer.');
+    }
+    const corrections = history.filter((entry) => entry.correctsTransferId === id);
+    const left = roundQty(original.moved - corrections.reduce((sum, entry) => sum + entry.moved, 0), product.unit);
+    if (left <= 0) throw new Error('This transfer is already fully corrected.');
+    if (!product.trackExpiry) {
+      return { original, product, from, to, left, qty: Math.min(left, stockAt(product, from)) };
+    }
+    const restored = new Map(normalizeLots(corrections.flatMap((entry) => entry.movedLots ?? []))
+      .map(({ date, qty }) => [date, qty]));
+    const request = original.movedLots.map(({ date, qty }) => ({ date, qty: round3(qty - (restored.get(date) || 0)) }));
+    const { lots, taken } = takeMatchingLots(lotsAt(product, from), request);
+    return { original, product, from, to, left, qty: lotsTotal(taken), lots, taken };
+  }
+
+  correctTransfer(id, expectedQty) {
+    return this.#stockChange(async () => {
+      const plan = await this.previewTransferCorrection(id);
+      const { product, from, to, qty, lots, taken } = plan;
+      if (!qty) throw new Error('No stock from this transfer is available to return.');
+      if (qty !== expectedQty) throw new Error('The available quantity changed. Review the transfer again.');
+      if (taken) {
+        this.#writeLots(product, from, lots);
+        this.#writeLots(product, to, normalizeLots([...lotsAt(product, to), ...taken]));
+      } else {
+        this.#setStock(product, from, stockAt(product, from) - qty);
+        this.#setStock(product, to, stockAt(product, to) + qty);
+      }
+      product.updatedAt = Date.now();
+      const entry = this.#log({
+        kind: 'move', correctsTransferId: id, productId: product.id, name: product.name,
+        unit: normalizeUnit(product.unit), moved: qty, quantity: product.quantity,
+        locationId: from || null, locationName: this.locationName(from),
+        toLocationId: to || null, toLocationName: this.locationName(to),
+        ...(taken ? { movedLots: taken } : {}),
+      });
+      await this.#saveStock();
+      this.#emit();
+      return entry;
+    });
   }
 
   /* ---------- Locations ---------- */
