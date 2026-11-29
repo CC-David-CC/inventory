@@ -95,6 +95,24 @@ export function consumeLotAt(lots, date, qty) {
   };
 }
 
+/** Take only the requested expiry buckets, preserving all other stock. */
+export function takeMatchingLots(lots, request) {
+  const available = new Map(normalizeLots(lots).map(({ date, qty }) => [date, qty]));
+  const taken = [];
+  for (const { date, qty } of normalizeLots(request)) {
+    const held = available.get(date) || 0;
+    const amount = Math.min(qty, held);
+    if (amount > 0) {
+      taken.push({ date, qty: amount });
+      available.set(date, round3(held - amount));
+    }
+  }
+  return {
+    lots: normalizeLots([...available].map(([date, qty]) => ({ date, qty }))),
+    taken,
+  };
+}
+
 /**
  * Make the lots sum to `target`: growth becomes undated stock (a
  * recount can't know a date), shrinkage leaves in FEFO order.

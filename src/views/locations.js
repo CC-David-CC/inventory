@@ -237,8 +237,8 @@ async function applyMoves(rows) {
       icon: 'move',
       action: {
         label: 'Undo',
-        onClick: () => store.undoTransfers(token).catch(() => {
-          toast('Couldn’t undo. Check your connection', { icon: 'wifiOff' });
+        onClick: () => store.undoTransfers(token).catch((error) => {
+          toast(error.message || 'Couldn’t undo this replenishment.', { icon: 'info' });
         }),
       },
     });

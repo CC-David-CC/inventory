@@ -1462,6 +1462,23 @@ describe('transferMany', () => {
     expect(store.productById(p.id).lots[back.id]).toEqual([{ date: '2026-09-01', qty: 6 }]);
     expect(store.productById(p.id).lots[shelf.id]).toBeUndefined();
   });
+
+  it('preserves the move and unrelated stock when transferred lots have been consumed', async () => {
+    const shelf = await store.addLocation({ name: 'Shelf' });
+    const back = await store.addLocation({ name: 'Back' });
+    const product = await store.addProduct({ name: 'Fixture dates', quantity: 0, trackExpiry: true });
+    const expiry = '2027-02-01';
+    const otherExpiry = '2027-04-01';
+    await store.adjustStock(product.id, { delta: 6, locationId: back.id, expiryDate: expiry });
+    await store.adjustStock(product.id, { delta: 10, locationId: shelf.id, expiryDate: otherExpiry });
+    const token = await store.transferMany([{ productId: product.id, from: back.id, to: shelf.id, qty: 4 }]);
+    await store.adjustStock(product.id, { delta: -3, locationId: shelf.id });
+    await expect(store.undoTransfers(token)).rejects.toThrow(/transferred lots/);
+    await store.init();
+    expect(store.productById(product.id).lots[shelf.id]).toEqual([{ date: expiry, qty: 1 }, { date: otherExpiry, qty: 10 }]);
+    expect(store.productById(product.id).lots[back.id]).toEqual([{ date: expiry, qty: 2 }]);
+    expect(store.activity.find(({ id }) => id === token.activityIds[0]).movedLots).toEqual([{ date: expiry, qty: 4 }]);
+  });
 });
 
 describe('take-out sessions', () => {

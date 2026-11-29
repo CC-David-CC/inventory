@@ -102,7 +102,7 @@ import {
   takeoutLineByCode, takeoutLineFor, takeoutRef,
 } from './takeout.js';
 import {
-  normalizeLots, lotsTotal, addLot, consumeLots, consumeLotAt, resizeLots, lotsAt,
+  normalizeLots, lotsTotal, addLot, consumeLots, consumeLotAt, takeMatchingLots, resizeLots, lotsAt,
 } from './lots.js';
 import { normalizeUnit, roundQty } from './units.js';
 import { deletePhoto } from './photos.js';
@@ -1574,10 +1574,12 @@ class Store extends EventTarget {
     const available = stockAt(p, fromKey);
     const moved = roundQty(Math.min(Math.max(0, Number(qty) || 0), available), p.unit);
     if (!moved) throw new Error('Nothing to move');
+    let movedLots;
     if (p.trackExpiry) {
       // The moved units keep their dates: FEFO out of one bucket, the
       // same lots into the other.
       const { lots, taken } = consumeLots(lotsAt(p, fromKey), moved);
+      movedLots = taken;
       this.#writeLots(p, fromKey, lots);
       this.#writeLots(p, toKey, normalizeLots([...lotsAt(p, toKey), ...taken]));
     } else {
@@ -1591,6 +1593,7 @@ class Store extends EventTarget {
       name: p.name,
       unit: normalizeUnit(p.unit),
       moved,
+      ...(movedLots ? { movedLots } : {}),
       quantity: p.quantity,
       locationId: fromKey || null,
       locationName: this.locationName(fromKey),
@@ -1652,6 +1655,7 @@ class Store extends EventTarget {
         name: p.name,
         unit: normalizeUnit(p.unit),
         moved,
+        ...(movedLots ? { movedLots } : {}),
         quantity: p.quantity,
         locationId: fromKey || null,
         locationName: this.locationName(fromKey),
@@ -1679,31 +1683,21 @@ class Store extends EventTarget {
 
   async #undoTransfers(token) {
     if (!token?.moves?.length) return;
-    await this.#retractActivity(token.activityIds);
     const now = Date.now();
     for (const move of token.moves) {
       const p = this.productById(move.productId);
-      if (!p) continue;
+      if (!p) throw new Error('The moved product is no longer available.');
       const fromKey = move.from || UNASSIGNED;
       const toKey = move.to || UNASSIGNED;
       const available = stockAt(p, fromKey);
-      const moved = roundQty(Math.min(move.qty, available), p.unit);
-      if (!moved) continue;
+      const moved = roundQty(move.qty, p.unit);
+      if (!moved || available < moved) throw new Error('Some transferred stock has already left the destination.');
       if (p.trackExpiry) {
-        let lots = lotsAt(p, fromKey);
-        const taken = [];
-        let remaining = moved;
         // Reverse the original lots, not unrelated older stock already
         // at the destination. Old tokens without dates retain FEFO.
-        for (const lot of move.lots || [{ qty: moved }]) {
-          const qty = Math.min(lot.qty, remaining);
-          const result = lot.date === undefined
-            ? consumeLots(lots, qty) : consumeLotAt(lots, lot.date, qty);
-          lots = result.lots;
-          taken.push(...result.taken);
-          remaining = round3(remaining - lotsTotal(result.taken));
-          if (remaining <= 0) break;
-        }
+        const held = lotsAt(p, fromKey);
+        const { lots, taken } = move.lots ? takeMatchingLots(held, move.lots) : consumeLots(held, moved);
+        if (lotsTotal(taken) !== moved) throw new Error('Some transferred lots have already left the destination.');
         this.#writeLots(p, fromKey, lots);
         this.#writeLots(p, toKey, normalizeLots([...lotsAt(p, toKey), ...taken]));
       } else {
@@ -1712,6 +1706,7 @@ class Store extends EventTarget {
       }
       p.updatedAt = now;
     }
+    await this.#retractActivity(token.activityIds);
     this.#emit();
     await this.#saveStock();
   }
