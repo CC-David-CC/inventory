@@ -8,6 +8,7 @@
 
 import { formatQtyIn, unitLabel, isCountUnit } from './units.js';
 import { UNASSIGNED_LABEL } from './stock.js';
+import { locationClock } from './location-books.js';
 
 /** Every kind the log can hold, in the order the filter offers them. */
 export const ACTIVITY_KINDS = [
@@ -113,6 +114,13 @@ export function dayKey(ts) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+export function activityCalendar(entry, locationId) {
+  const destination = locationId && entry.toLocationId === locationId;
+  const zone = destination ? entry.toTimeZone : entry.timeZone;
+  const recorded = destination ? entry.toLocalDate : entry.localDate;
+  return { ...locationClock(entry.at, zone), ...(recorded ? { date: recorded } : {}), zone };
+}
+
 /** "August 2026" for a YYYY-MM bucket key. */
 export function monthLabel(month) {
   const [y, m] = String(month).split('-').map(Number);
@@ -144,10 +152,8 @@ const norm = (s) => String(s ?? '').toLowerCase().normalize('NFD').replace(/[\u0
  * everything. A reason filter implies removals; 'unspecified' matches
  * removals from before reasons existed.
  */
-export function filterActivity(entries, { query = '', kind = '', productId = '', reason = '', from = '', to = '' } = {}) {
+export function filterActivity(entries, { query = '', kind = '', productId = '', reason = '', from = '', to = '', locationId = '' } = {}) {
   const q = norm(query.trim());
-  const after = dayStart(from);
-  const before = dayEnd(to);
   return entries.filter((a) => {
     if (kind && a.kind !== kind) return false;
     if (reason) {
@@ -155,8 +161,11 @@ export function filterActivity(entries, { query = '', kind = '', productId = '',
       if (reason === 'unspecified' ? a.reason : (a.reason || '') !== reason) return false;
     }
     if (productId && a.productId !== productId) return false;
-    if (after !== null && a.at < after) return false;
-    if (before !== null && a.at > before) return false;
+    if (locationId && a.locationId !== locationId && a.toLocationId !== locationId) return false;
+    if (from || to) {
+      const date = activityCalendar(a, locationId).date;
+      if ((from && date < from) || (to && date > to)) return false;
+    }
     if (q && !(norm(a.name).includes(q) || norm(a.note).includes(q))) return false;
     return true;
   });
@@ -167,13 +176,13 @@ export function filterActivity(entries, { query = '', kind = '', productId = '',
  * day. `in`/`out`/`net` total the day's movement for the header — over
  * counted units only, since kilograms and pieces don't add up.
  */
-export function groupByDay(entries) {
+export function groupByDay(entries, locationId) {
   const days = new Map();
   for (const a of entries) {
-    const key = dayKey(a.at);
+    const { date: key, zone } = activityCalendar(a, locationId);
     let day = days.get(key);
     if (!day) {
-      day = { key, at: a.at, entries: [], net: 0, in: 0, out: 0 };
+      day = { key, at: a.at, entries: [], net: 0, in: 0, out: 0, ...(zone ? { zone } : {}) };
       days.set(key, day);
     }
     day.entries.push(a);
@@ -183,7 +192,7 @@ export function groupByDay(entries) {
     if (delta > 0) day.in = round3(day.in + delta);
     else day.out = round3(day.out - delta);
   }
-  return [...days.values()];
+  return [...days.values()].sort((a, b) => b.key.localeCompare(a.key));
 }
 
 const round3 = (n) => Math.round(n * 1000) / 1000;

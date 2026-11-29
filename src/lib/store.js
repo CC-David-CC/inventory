@@ -106,6 +106,7 @@ import {
 } from './lots.js';
 import { normalizeUnit, roundQty } from './units.js';
 import { deletePhoto } from './photos.js';
+import { locationClock, locationProfile } from './location-books.js';
 import {
   UNASSIGNED, UNASSIGNED_LABEL, migrateProduct, stockEntries,
   stockAt, totalStock, withStockAt, defaultLocationId, minMap, binMap,
@@ -318,7 +319,14 @@ class Store extends EventTarget {
   /* ---------- Activity ---------- */
 
   #log(entry) {
-    const row = { id: uid(), at: Date.now(), ...entry };
+    const at = Date.now();
+    const timeZone = this.locationById(entry.locationId)?.timeZone;
+    const toTimeZone = this.locationById(entry.toLocationId)?.timeZone;
+    const row = {
+      id: uid(), at, ...entry,
+      ...(timeZone ? { timeZone, localDate: locationClock(at, timeZone).date } : {}),
+      ...(toTimeZone ? { toTimeZone, toLocalDate: locationClock(at, toTimeZone).date } : {}),
+    };
     this.activity.unshift(row);
     if (this.activity.length > ACTIVITY_MAX) {
       this.#overflow.push(...this.activity.splice(ACTIVITY_MAX));
@@ -1789,6 +1797,7 @@ class Store extends EventTarget {
       id: uid(),
       name: String(data.name || '').trim(),
       note: String(data.note || '').trim(),
+      ...locationProfile({ ...data, rateBase: this.settings.currency }),
       createdAt: Date.now(),
     };
     this.locations.push(loc);
@@ -1804,7 +1813,9 @@ class Store extends EventTarget {
   async #updateLocation(id, patch) {
     const l = this.locationById(id);
     if (!l) throw new Error('Location not found');
-    Object.assign(l, patch);
+    const profile = ['timeZone', 'currency', 'rate'].some((key) => key in patch)
+      ? locationProfile({ ...l, ...patch, rateBase: this.settings.currency }) : {};
+    Object.assign(l, patch, profile);
     this.#emit();
     await this.#save('locations', this.locations);
     return l;

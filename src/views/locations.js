@@ -5,7 +5,9 @@ import { locationTotals } from '../lib/inventory.js';
 import { UNASSIGNED, UNASSIGNED_LABEL, NO_LOCATION, bucketKey } from '../lib/stock.js';
 import { replenishRows, replenishTotals, rowMoves } from '../lib/replenish.js';
 import { EACH, formatQtyIn, unitLabel } from '../lib/units.js';
-import { formatMoney, formatQty } from '../lib/util.js';
+import { dateStamp, downloadFile, formatMoney, formatQty } from '../lib/util.js';
+import { locationClock, locationValuation } from '../lib/location-books.js';
+import { escapeFormula, toCSV } from '../lib/csv.js';
 import { openLocationForm } from '../ui/locationform.js';
 import { openStockForm } from '../ui/stockform.js';
 import { openProductForm } from '../ui/productform.js';
@@ -33,6 +35,7 @@ function renderInto(root, state, render) {
       el('p.view-sub', {}, 'Where your stock lives, and what each place should hold')
     ),
     el('div.view-actions', {},
+      store.locations.length > 0 && el('button.btn.btn-secondary', { type: 'button', onclick: exportValuation }, 'Export valuation'),
       el('button.btn.btn-primary', { html: icon('plus', 16, 2.2), onclick: () => openLocationForm() }, ' Add location')
     )
   ));
@@ -72,7 +75,8 @@ function renderInto(root, state, render) {
       accent: true,
       title: l.name,
       sub: l.note,
-      totals: locationTotals(store.products, l.id),
+      totals: locationValuation(store.products, l, store.settings.currency),
+      calendar: l.timeZone ? locationClock(Date.now(), l.timeZone).date + ' · ' + l.timeZone : '',
       short: shortBy.get(l.id) || 0,
       onShort: () => showShort(l.id),
       locationId: l.id,
@@ -250,13 +254,14 @@ async function applyMoves(rows) {
 
 /* ---------- Location cards ---------- */
 
-function card({ icon: ic, accent = false, title, sub, totals, short = 0, onShort = null, locationId, onEdit = null }) {
+function card({ icon: ic, accent = false, title, sub, totals, calendar, short = 0, onShort = null, locationId, onEdit = null }) {
   return el('div.card.entity-card', {},
     el('div.head', {},
       el('span.item-ic', { className: `item-ic${accent ? ' accent' : ''}`, html: icon(ic, 18) }),
       el('div.grow', {},
         el('h3', {}, title),
-        sub ? el('div.small.muted', {}, sub) : null
+        sub ? el('div.small.muted', {}, sub) : null,
+        calendar && el('div.small.muted', {}, calendar)
       ),
       onEdit && el('div.actions', {},
         el('button.icon-btn', {
@@ -270,7 +275,10 @@ function card({ icon: ic, accent = false, title, sub, totals, short = 0, onShort
       el('span', {}, el('strong', {}, formatQty(totals.products)), ` product${totals.products === 1 ? '' : 's'}`),
       el('span', {}, el('strong', {}, formatQty(totals.units)), ` ${unitLabel(EACH, totals.units)}`),
       totals.measured ? el('span', {}, el('strong', {}, formatQty(totals.measured)), ' measured') : null,
-      el('span', {}, el('strong', {}, formatMoney(totals.value, store.settings.currency)), ' at cost')
+      el('span', {}, el('strong', {}, formatMoney(totals.value, store.settings.currency)), ' at cost'),
+      totals.currency && totals.currency !== store.settings.currency && el('span', {},
+        totals.localValue == null ? 'Set a rate for ' + totals.currency
+          : el('strong', {}, formatMoney(totals.localValue, totals.currency), ' ', totals.currency))
     ),
     // What this place is missing, as a way into the list that fixes it.
     short
@@ -281,4 +289,20 @@ function card({ icon: ic, accent = false, title, sub, totals, short = 0, onShort
     totals.products ? el('a.entity-link', { href: `#/products?location=${encodeURIComponent(locationId)}` },
       'See what’s here', el('span', { html: icon('chevR', 15) })) : null
   );
+}
+
+function exportValuation() {
+  const now = Date.now();
+  const base = store.settings.currency;
+  const locations = [...store.locations];
+  if (locationTotals(store.products, UNASSIGNED).products) locations.push({ id: UNASSIGNED, name: UNASSIGNED_LABEL });
+  const rows = locations.map((location) => {
+    const estimate = locationValuation(store.products, location, base);
+    return [escapeFormula(location.name), locationClock(now, location.timeZone).date, location.timeZone || '',
+      estimate.products, base, estimate.value.toFixed(2), estimate.currency, estimate.rate ?? '',
+      estimate.localValue?.toFixed(2) ?? ''];
+  });
+  const header = ['Location', 'Local date', 'Time zone', 'Products', 'Inventory currency', 'Value at cost',
+    'Reporting currency', 'Local units per inventory unit', 'Local value at cost'];
+  downloadFile(`inventory-location-valuation-${dateStamp()}.csv`, toCSV([header, ...rows]));
 }

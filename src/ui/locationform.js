@@ -4,12 +4,30 @@ import { toast } from './toast.js';
 import { store } from '../lib/store.js';
 import { stockAt } from '../lib/stock.js';
 import { formatQtyIn, unitLabel } from '../lib/units.js';
+import { CURRENCIES } from '../lib/currencies.js';
 
 export function openLocationForm(location = null, { onSaved } = {}) {
   const isEdit = !!location;
 
   const nameInput = el('input.input', { id: 'loc-name', required: true, maxLength: 120, value: location?.name || '', placeholder: 'e.g. Main warehouse' });
   const noteInput = el('input.input', { id: 'loc-note', maxLength: 200, value: location?.note || '', placeholder: 'e.g. Aisle-bin coded, A3-12' });
+  const base = store.settings.currency;
+  const zone = el('input.input', { id: 'loc-zone', value: location?.timeZone || '', placeholder: 'America/Los_Angeles' });
+  const currency = el('select.select', { id: 'loc-currency' },
+    el('option', { value: '' }, `Inventory currency (${base})`),
+    CURRENCIES.map(({ code, name }) => el('option', { value: code, selected: code === location?.currency }, `${code} · ${name}`)));
+  const rate = el('input.input', {
+    id: 'loc-rate', type: 'number', min: '0', max: '1000000000', step: 'any',
+    value: location?.rateBase === base ? location.rate : '',
+  });
+  const conversion = el('div.field', {}, el('label', { htmlFor: 'loc-rate' }, `Local units per 1 ${base}`), rate);
+  const showConversion = () => {
+    conversion.hidden = !currency.value || currency.value === base;
+    rate.required = !conversion.hidden;
+  };
+  currency.addEventListener('change', showConversion);
+  showConversion();
+  const settingsError = el('p.field-error', { role: 'alert', hidden: true });
   const nameErr = el('p.field-error', { id: 'loc-name-error', hidden: true }, 'A location name is required.');
   nameInput.setAttribute('aria-describedby', nameErr.id);
   const submit = el('button.btn.btn-primary.btn-block', { type: 'submit' }, isEdit ? 'Save changes' : 'Add location');
@@ -23,15 +41,17 @@ export function openLocationForm(location = null, { onSaved } = {}) {
       if (!name) { nameInput.focus(); return; }
       submit.disabled = true;
       try {
-        if (isEdit) await store.updateLocation(location.id, { name, note: noteInput.value.trim() });
-        else await store.addLocation({ name, note: noteInput.value.trim() });
+        const fields = { name, note: noteInput.value.trim(), timeZone: zone.value.trim(),
+          currency: currency.value, rate: rate.valueAsNumber };
+        if (isEdit) await store.updateLocation(location.id, fields);
+        else await store.addLocation(fields);
         toast(isEdit ? 'Location saved' : 'Location added');
         modal.close();
         onSaved?.();
       } catch (err) {
-        console.error(err);
         submit.disabled = false;
-        toast('Couldn’t save. Check your connection', { icon: 'wifiOff' });
+        settingsError.textContent = err.message || 'Couldn’t save this location.';
+        settingsError.hidden = false;
       }
     },
   },
@@ -41,6 +61,10 @@ export function openLocationForm(location = null, { onSaved } = {}) {
     el('div.field', {},
       el('label', { htmlFor: 'loc-note' }, 'Note'),
       noteInput),
+    el('div.field', {}, el('label', { htmlFor: 'loc-zone' }, 'Time zone'), zone),
+    el('div.field', {}, el('label', { htmlFor: 'loc-currency' }, 'Reporting currency'), currency),
+    conversion,
+    settingsError,
     submit,
     isEdit && el('button.btn.btn-ghost.btn-block', {
       type: 'button',
@@ -90,11 +114,12 @@ export function openLocationForm(location = null, { onSaved } = {}) {
   );
 
   /* Unsaved typing must survive a mistap on the scrim. */
-  const opened = `${nameInput.value}\0${noteInput.value}`;
+  const formValues = () => JSON.stringify([nameInput.value, noteInput.value, zone.value, currency.value, rate.value]);
+  const opened = formValues();
 
   const modal = openModal({
     title: isEdit ? 'Edit location' : 'New location',
     content: form,
-    unsaved: () => `${nameInput.value}\0${noteInput.value}` !== opened,
+    unsaved: () => formValues() !== opened,
   });
 }

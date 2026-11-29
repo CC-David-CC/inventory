@@ -1,4 +1,26 @@
 import { describe, it, expect } from 'vitest';
+import { locationClock, locationProfile, locationValuation } from '../src/lib/location-books.js';
+import { validateLocationLedger } from '../src/lib/project-ledger.js';
+
+it('scopes one transfer to either local calendar and converts only the report value', () => {
+  const time = Date.parse('2026-12-01T00:30:00Z');
+  const west = { id: 'west', ...locationProfile({ timeZone: 'America/Los_Angeles' }) };
+  const east = { id: 'east', ...locationProfile({ timeZone: 'Asia/Tokyo', currency: 'JPY', rateBase: 'USD', rate: 150 }) };
+  const move = {
+    id: 'move', at: time, transfer: true, kind: 'move', productId: 'item', moved: 2, unit: 'each',
+    locationId: west.id, timeZone: west.timeZone, localDate: locationClock(time, west.timeZone).date,
+    toLocationId: east.id, toTimeZone: east.timeZone, toLocalDate: locationClock(time, east.timeZone).date,
+  };
+  expect(filterActivity([move], { locationId: west.id, from: '2026-11-30', to: '2026-11-30' })).toHaveLength(1);
+  expect(filterActivity([move], { locationId: east.id, from: '2026-11-30', to: '2026-11-30' })).toHaveLength(0);
+  expect(filterActivity([move], { locationId: east.id, from: '2026-12-01', to: '2026-12-01' })).toHaveLength(1);
+  expect(locationValuation([{ id: 'item', quantity: 2, cost: 4, stock: { east: 2 } }], east, 'USD'))
+    .toMatchObject({ value: 8, currency: 'JPY', rate: 150, localValue: 1200 });
+  const data = { locations: [west, east], activity: [move] };
+  expect(() => validateLocationLedger(data)).not.toThrow();
+  expect(() => validateLocationLedger({ ...data, activity: [move, { ...move, transfer: false, id: 'bad',
+    correctsTransferId: 'missing', moved: 1 }] })).toThrow(/correction link/);
+});
 import {
   filterActivity, groupByDay, dayLabel, dayKey, monthKey, monthLabel,
   dayStart, dayEnd, mergeEntries, activityLabel, kindLabel, kindIcon,

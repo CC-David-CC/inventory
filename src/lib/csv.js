@@ -8,6 +8,7 @@
 import { parseQty, parseMoney } from './util.js';
 import { normalizeUnit, isCountUnit } from './units.js';
 import { stockEntries, binMap, binAt, defaultLocationId, UNASSIGNED_LABEL } from './stock.js';
+import { activityCalendar } from './activity.js';
 
 /* ---------- Parsing ---------- */
 
@@ -565,7 +566,6 @@ export const ACTIVITY_COLUMNS = [
   'Location', 'To location', 'Note',
 ];
 
-const pad2 = (n) => String(n).padStart(2, '0');
 
 /**
  * Serialize activity entries for bookkeeping. Date and time are local
@@ -586,14 +586,14 @@ const pad2 = (n) => String(n).padStart(2, '0');
  * the app is built around was missing from its own audit export, and a
  * move exported as a row that stated nothing at all.
  */
-export function activityToCSV(entries, { products = [], label = (a) => a.kind, reason = (a) => a.reason || '' } = {}) {
+export function activityToCSV(entries, { products = [], label = (a) => a.kind, reason = (a) => a.reason || '', locationId = '' } = {}) {
   const skuOf = new Map(products.map((p) => [p.id, p.sku || '']));
-  const rows = [ACTIVITY_COLUMNS];
+  const extended = entries.some((entry) => entry.timeZone || entry.toTimeZone || entry.correctsTransferId);
+  const rows = [extended ? [...ACTIVITY_COLUMNS, 'Time zone', 'Transfer ID', 'Corrects transfer ID'] : ACTIVITY_COLUMNS];
   for (const a of entries) {
-    const d = new Date(a.at);
+    const { date, time, zone } = activityCalendar(a, locationId);
     rows.push([
-      `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`,
-      `${pad2(d.getHours())}:${pad2(d.getMinutes())}`,
+      date, time,
       // The caller's label is fixed strings today, but the default
       // prints a.kind raw, and kinds can arrive through a restored
       // backup — guard the cell like every other text cell here.
@@ -609,6 +609,7 @@ export function activityToCSV(entries, { products = [], label = (a) => a.kind, r
       escapeFormula(a.locationName ?? ''),
       escapeFormula(a.toLocationName ?? ''),
       escapeFormula(a.note ?? ''),
+      ...(extended ? [zone || '', a.transfer ? escapeFormula(a.id) : '', escapeFormula(a.correctsTransferId ?? '')] : []),
     ]);
   }
   return toCSV(rows);

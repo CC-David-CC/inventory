@@ -9,7 +9,7 @@ import { icon } from '../ui/icons.js';
 import { store } from '../lib/store.js';
 import {
   ACTIVITY_KINDS, REMOVAL_REASONS, activityLabel, kindIcon, kindLabel, reasonLabel,
-  filterActivity, groupByDay, dayLabel, monthLabel, mergeEntries,
+  activityCalendar, filterActivity, groupByDay, dayLabel, monthLabel, mergeEntries,
 } from '../lib/activity.js';
 import { activityToCSV } from '../lib/csv.js';
 import { formatQty, formatMoney, round2, downloadFile, dateStamp, debounce } from '../lib/util.js';
@@ -17,6 +17,7 @@ import { formatQtyIn, unitLabel } from '../lib/units.js';
 import { openStockForm } from '../ui/stockform.js';
 import { toast } from '../ui/toast.js';
 import { confirmDialog } from '../ui/modal.js';
+import { locationClock } from '../lib/location-books.js';
 
 const KIND_CHIPS = [{ key: '', label: 'All' }, ...ACTIVITY_KINDS];
 const REASON_KEYS = ['unspecified', ...REMOVAL_REASONS.map((r) => r.key)];
@@ -29,6 +30,7 @@ export function historyView() {
     query: '',
     kind: ACTIVITY_KINDS.some((k) => k.key === params.get('kind')) ? params.get('kind') : '',
     productId: params.get('product') || '',
+    locationId: store.locationById(params.get('location'))?.id || '',
     reason: REASON_KEYS.includes(params.get('reason')) ? params.get('reason') : '',
     from: '',
     to: '',
@@ -73,6 +75,11 @@ export function historyView() {
 
   const fromInput = dateInput('From', () => { state.from = fromInput.value; syncRange(); render(); });
   const toInput = dateInput('To', () => { state.to = toInput.value; syncRange(); render(); });
+  const locationSelect = el('select.select', {
+    'aria-label': 'Filter history by location',
+    onchange: () => { state.locationId = locationSelect.value; syncRange(); syncUrl(); render(); },
+  }, el('option', { value: '' }, 'All locations'),
+  store.locations.map(({ id, name }) => el('option', { value: id, selected: id === state.locationId }, name)));
 
   function dateInput(label, onChange) {
     return el('input.input.date-input', { type: 'date', 'aria-label': `${label} date`, onchange: onChange });
@@ -81,7 +88,10 @@ export function historyView() {
   /* Each end bounds the other, and neither reaches past today: a range
      that can't hold anything isn't worth offering in the picker. */
   function syncRange() {
-    const today = dateStamp();
+    const now = Date.now();
+    const selected = store.locationById(state.locationId);
+    const today = selected ? locationClock(now, selected.timeZone).date
+      : [dateStamp(), ...store.locations.filter((l) => l.timeZone).map((l) => locationClock(now, l.timeZone).date)].sort().at(-1);
     fromInput.max = state.to || today;
     toInput.min = state.from || '';
     toInput.max = today;
@@ -150,6 +160,7 @@ export function historyView() {
   function syncUrl() {
     const q = new URLSearchParams();
     if (state.productId) q.set('product', state.productId);
+    if (state.locationId) q.set('location', state.locationId);
     if (state.kind) q.set('kind', state.kind);
     if (state.reason) q.set('reason', state.reason);
     const qs = q.toString();
@@ -159,11 +170,12 @@ export function historyView() {
   const clearBtn = el('button.btn.btn-ghost', {
     type: 'button',
     onclick: () => {
-      Object.assign(state, { query: '', kind: '', productId: '', reason: '', from: '', to: '' });
+      Object.assign(state, { query: '', kind: '', productId: '', locationId: '', reason: '', from: '', to: '' });
       search.value = '';
       fromInput.value = '';
       toInput.value = '';
       productSelect.value = '';
+      locationSelect.value = '';
       syncRange();
       syncUrl();
       renderChips();
@@ -188,6 +200,7 @@ export function historyView() {
     el('div.toolbar', {},
       el('div.searchbox', { html: icon('search', 16, 2) }, search),
       el('div.select-wrap', { style: { minWidth: '170px' } }, productSelect),
+      store.locations.length > 0 && el('div.select-wrap', {}, locationSelect),
       el('div.date-range', {},
         el('span.date-end', {}, el('span.small.muted', {}, 'From'), fromInput),
         el('span.date-end', {}, el('span.small.muted', {}, 'to'), toInput)
@@ -222,8 +235,9 @@ export function historyView() {
     downloadFile(`inventory-history-${dateStamp()}.csv`,
       activityToCSV(rows, {
         products: store.products,
-        label: (a) => kindLabel(a.kind),
+        label: (a) => a.correctsTransferId ? 'Transfer correction' : kindLabel(a.kind),
         reason: (a) => reasonLabel(a.reason),
+        locationId: state.locationId,
       }));
     toast(`Exported ${rows.length} entr${rows.length === 1 ? 'y' : 'ies'}`, { icon: 'fileDown' });
   }
@@ -267,7 +281,7 @@ export function historyView() {
     countLine.textContent = entries.length
       ? `${formatQty(rows.length)}${filtered ? ` of ${formatQty(entries.length)}` : ''} ${rows.length === 1 && !filtered ? 'entry' : 'entries'}`
       : '';
-    clearBtn.hidden = !(state.query || state.kind || state.productId || state.reason || state.from || state.to);
+    clearBtn.hidden = !(state.query || state.kind || state.productId || state.locationId || state.reason || state.from || state.to);
 
     clear(listWrap);
     if (!rows.length) {
@@ -279,15 +293,18 @@ export function historyView() {
           : 'Receiving, removing, and recounting stock all show up here.')
       )));
     } else {
-      for (const day of groupByDay(rows)) listWrap.append(dayCard(day));
+      for (const day of groupByDay(rows, state.locationId)) listWrap.append(dayCard(day));
     }
     listWrap.append(olderFooter());
   }
 
   function dayCard(day) {
-    return el('section.day-group', { 'aria-label': dayLabel(day.at) },
+    const label = day.zone ? new Date(day.key + 'T12:00:00').toLocaleDateString(undefined, {
+      weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
+    }) : dayLabel(day.at);
+    return el('section.day-group', { 'aria-label': label },
       el('header.day-head', {},
-        el('h2.day-title', {}, dayLabel(day.at)),
+        el('h2.day-title', {}, label),
         el('span.day-net', {},
           day.in ? el('span.activity-delta.pos', {}, `+${formatQty(day.in)}`) : null,
           day.out ? el('span.activity-delta.neg', {}, `-${formatQty(day.out)}`) : null
@@ -299,7 +316,8 @@ export function historyView() {
 
   function entryRow(a) {
     const live = a.productId && liveIds.has(a.productId);
-    const time = new Date(a.at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+    const { zone } = activityCalendar(a, state.locationId);
+    const time = new Date(a.at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit', timeZone: zone });
     const money = (n) => formatMoney(n, store.settings.currency);
     // What a receipt cost, when it was recorded — the number owners go
     // hunting for at reorder time.

@@ -5,6 +5,7 @@ import {buildBackup,validateBackup,BACKUP_APP} from '../src/lib/backup.js';
 import {photoPath} from '../src/lib/photos.js';
 import {mountShell} from '../src/ui/shell.js';
 import {applyTheme} from '../src/ui/theme.js';
+import {validateLocationLedger} from '../src/lib/project-ledger.js';
 
 const backup=async()=>structuredClone(buildBackup(store,0,await store.loadAllArchives()));
 const photoPaths=data=>[...new Set(data.products.filter(p=>p.imagePath).map(p=>{
@@ -18,6 +19,7 @@ function canonical(value){
 window.prepareWebOSProject=async(doc,identity,codec)=>{
   if(doc){
     if(doc.backup?.app!==BACKUP_APP || doc.backup.version!==1 || !validateBackup(doc.backup).ok || !Array.isArray(doc.journal))throw Error('Invalid inventory backup.');
+    validateLocationLedger(doc.backup.data);
     const paths=photoPaths(doc.backup.data);
     if(!Array.isArray(doc.photos)||paths.length!==doc.photos.length||paths.some(p=>!doc.photos.some(r=>r.path===p)))throw Error('Invalid inventory photo collection.');
   }
