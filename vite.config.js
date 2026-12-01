@@ -11,6 +11,7 @@ export default defineConfig({
     generateBundle() {
       const add = name => this.emitFile({type:'asset',fileName:name,source:readFileSync(join('public',name))});
       for (const name of ['manifest.json','favicon.ico','icon-192.png','icon-512.png','icon-maskable-512.png']) add(name);
+      add('stock-posting.mjs');
       for (const folder of ['legal']) for (const name of readdirSync(join('public',folder))) add(folder+'/'+name);
     },
   }],

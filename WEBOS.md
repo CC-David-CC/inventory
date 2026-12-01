@@ -6,6 +6,12 @@ Each .stockroom project carries a versioned Inventory backup, any active stockta
 
 The native document loads the viewer’s project-frame-storage.js before its modules. The host mountFramedJsonProject gives that document private in-memory Web Storage and disables native IndexedDB.
 
+## Signed stockrooms and till receipts
+
+The PostgreSQL Files codec generates each accepted stockroom from its scoped business facts. It keeps product stock by location or expiry lot, and derives balances and quantities. Counted units are whole numbers and measured units use integer thousandths. Photos reference immutable bytes by their digest. The retained draft and restore-point data rebuild the editor's working state.
+
+Sign in as a manager and save the stockroom in My files. In **Stock posting**, select the business, managed till and stock location. The stockroom needs the till's mapped SKUs and the same units. A finalized signed sale, restocked return or void can then advance the stockroom revision automatically. The stock receipt identifies the corresponding accepted revision. If the destination is short, replenish it and check **Refresh stock receipts**. The earlier pending acceptance can retry. The same source event is applied once. Use **Save as** to inspect an old backup separately after signed stock movements have been received.
+
 ## Physical phone replay
 
 1. Choose Office → Inventory. Create two locations. Add a product with opening stock of 12 in the first location and attach a test image.
