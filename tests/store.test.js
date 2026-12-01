@@ -13,7 +13,8 @@ working.read = (key) => structuredClone(kvData.get(key) ?? null);
 working.write = (key, value) => kvData.set(key, structuredClone(value));
 working.remove = (key) => kvData.delete(key);
 
-const { store, DEFAULT_SETTINGS } = await import('../src/lib/store.js');
+const { checkpointJournal, store, DEFAULT_SETTINGS } = await import('../src/lib/store.js');
+const { buildBackup } = await import('../src/lib/backup.js');
 const { totalStock } = await import('../src/lib/stock.js');
 
 beforeEach(async () => {
@@ -36,6 +37,29 @@ describe('init', () => {
     expect(store.products).toHaveLength(1);
     expect(store.products[0].name).toBe('Mouse');
     expect(store.settings.currency).toBe('EUR');
+  });
+
+  it('rebuilds a saved stockroom with drafts and restore points from the checkpoint', async () => {
+    const shelf = await store.addLocation({ name: 'Shelf' });
+    const product = await store.addProduct({ name: 'Jar', sku: 'HONEY', quantity: 10, locationId: shelf.id });
+    const restore = await store.saveSnapshot('before-sale');
+    await store.adjustStock(product.id, { delta: -2, reason: 'sold', locationId: shelf.id });
+    await store.startStocktake({ locationId: shelf.id });
+    await store.addToTakeout(product.id, { qty: 3 });
+    const backup = structuredClone(buildBackup(store, 0));
+    const workspace = await store.checkpointDrafts();
+    const rows = checkpointJournal({ backup, workspace });
+    expect(rows.some(([key]) => key.startsWith('inv:op:'))).toBe(false);
+    kvData.clear();
+    for (const [key, value] of rows) kvData.set(key, value);
+    await store.init();
+    expect(buildBackup(store, 0)).toEqual(backup);
+    expect(await store.checkpointDrafts()).toEqual(workspace);
+    expect(store.latestSnapshot()).toEqual(restore);
+    expect((await store.readSnapshot(restore.id)).products[0].quantity).toBe(10);
+    await store.adjustStock(product.id, { delta: 1, locationId: shelf.id });
+    await store.init();
+    expect(totalStock(store.productById(product.id))).toBe(9);
   });
 
   it('rolls a settings change back when it cannot be saved', async () => {

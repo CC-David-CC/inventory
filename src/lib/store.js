@@ -81,7 +81,7 @@ import { kvGet, kvDel, kvSetConfirmed } from './project-storage.js';
 import { Persistence } from './persistence.js';
 import { DEFAULT_LOW_STOCK, mergeImport, importedStock, inventoryStats } from './inventory.js';
 import { upsertSnapshot, sameSnapshot } from './reports.js';
-import { buildBackup, backupCounts, validateBackup } from './backup.js';
+import { BACKUP_APP, BACKUP_VERSION, buildBackup, backupCounts, validateBackup } from './backup.js';
 import { monthKey, mergeEntries, isRemovalReason } from './activity.js';
 import { migrateOrder, lineRemaining, OPEN_ORDER_STATUSES } from './reorder.js';
 import { DEFAULT_SAFETY_DAYS } from './demand.js';
@@ -191,6 +191,39 @@ const ACTIVITY_MAX = 400;
 
 /** How many automatic pre-danger snapshots to keep, newest first. */
 const AUTO_SNAPSHOT_MAX = 3;
+
+/** Rebuild the browser's working collections from a portable checkpoint. */
+export function checkpointJournal({ backup, workspace }) {
+  if (!workspace || Object.keys(workspace).sort().join(',') !== 'restorePoints,stocktake,takeout'
+    || (workspace.stocktake !== null && !Array.isArray(workspace.stocktake?.rows))
+    || (workspace.takeout !== null && !Array.isArray(workspace.takeout?.lines))
+    || !Array.isArray(workspace.restorePoints) || workspace.restorePoints.length > AUTO_SNAPSHOT_MAX) {
+    throw new Error('Invalid inventory working drafts.');
+  }
+  const { data } = backup;
+  const rows = ['settings', 'products', 'families', 'locations', 'suppliers', 'activity', 'orders', 'stocktakes', 'snapshots']
+    .map((key) => [KV[key], data[key]]);
+  const archives = Object.entries(data.archives || {}).sort(([a], [b]) => b.localeCompare(a));
+  rows.push([KV.archives, archives.map(([month, entries]) => ({ month, count: entries.length }))]);
+  for (const [month, entries] of archives) rows.push([archiveKey(month), entries]);
+  rows.push([KV.counts, workspace.stocktake], [KV.takeout, workspace.takeout]);
+
+  const seen = new Set();
+  const manifest = [];
+  for (const point of workspace.restorePoints) {
+    const saved = point?.backup;
+    if (typeof point?.id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(point.id) || seen.has(point.id)
+      || typeof point.reason !== 'string' || saved?.app !== BACKUP_APP || saved.version !== BACKUP_VERSION
+      || !Number.isSafeInteger(saved.exportedAt) || saved.exportedAt < 0 || !validateBackup(saved).ok) {
+      throw new Error('Invalid inventory restore point.');
+    }
+    seen.add(point.id);
+    rows.push([snapshotKey(point.id), saved]);
+    manifest.push({ id: point.id, at: saved.exportedAt, reason: point.reason, counts: backupCounts(saved.data) });
+  }
+  rows.push([KV.backups, manifest]);
+  return rows;
+}
 
 export const DEFAULT_SETTINGS = {
   theme: 'system',
@@ -3103,6 +3136,15 @@ class Store extends EventTarget {
   /** Newest automatic snapshot, or null. */
   latestSnapshot() {
     return this.backups[0] || null;
+  }
+
+  async checkpointDrafts() {
+    const restorePoints = await Promise.all(this.backups.map(async ({ id, reason }) => {
+      const backup = await kvGet(snapshotKey(id));
+      if (!backup) throw new Error('An inventory restore point is missing.');
+      return { id, reason, backup };
+    }));
+    return structuredClone({ stocktake: this.stocktake, takeout: this.takeout, restorePoints });
   }
 
   /** Read a stored snapshot back; null when it's gone or unreadable. */
