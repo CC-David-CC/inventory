@@ -36,6 +36,47 @@ LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
     FROM (SELECT location,sum(quantity) AS amount FROM webos_inventory.stock_values(product) GROUP BY location) s
 $$;
 
+CREATE FUNCTION webos_inventory.validate_transfers(data jsonb) RETURNS void
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog SET jit=off AS $$
+BEGIN
+    IF EXISTS(WITH moves AS MATERIALIZED (
+           SELECT a FROM jsonb_array_elements(data->'activity') a
+           UNION ALL SELECT a FROM jsonb_each(data->'archives') m CROSS JOIN LATERAL jsonb_array_elements(m.value) a
+        ), transfers AS MATERIALIZED (
+           SELECT a FROM moves WHERE a->'transfer'='true' OR nullif(a->>'correctsTransferId','') IS NOT NULL
+        ) SELECT FROM transfers t LEFT JOIN moves original ON original.a->>'id'=t.a->>'correctsTransferId'
+          WHERE t.a->>'kind' IS DISTINCT FROM 'move' OR webos_inventory.units(t.a->'moved',t.a->>'unit'='each')<=0
+             OR t.a->'locationId' IS NOT DISTINCT FROM t.a->'toLocationId'
+             OR (t.a?'movedLots' AND (jsonb_typeof(t.a->'movedLots') IS DISTINCT FROM 'array'
+                  OR webos_inventory.units(t.a->'moved',t.a->>'unit'='each') IS DISTINCT FROM
+                    (SELECT sum(webos_inventory.units(l->'qty',t.a->>'unit'='each')) FROM jsonb_array_elements(t.a->'movedLots') l)
+                  OR EXISTS(SELECT FROM jsonb_array_elements(t.a->'movedLots') l
+                      WHERE jsonb_typeof(l->'date') IS DISTINCT FROM 'string' OR webos_inventory.units(l->'qty',t.a->>'unit'='each')<=0)))
+             OR (t.a?'correctsTransferId' AND (original.a->'transfer' IS DISTINCT FROM 'true'
+                  OR original.a->'unit' IS DISTINCT FROM t.a->'unit' OR original.a->'productId' IS DISTINCT FROM t.a->'productId'
+                  OR original.a->'toLocationId' IS DISTINCT FROM t.a->'locationId'
+                  OR original.a->'locationId' IS DISTINCT FROM t.a->'toLocationId'
+                  OR (original.a?'movedLots')<>(t.a?'movedLots')))) THEN
+        RAISE EXCEPTION 'Invalid Inventory transfer or correction link' USING ERRCODE='22023';
+    END IF;
+    IF EXISTS(WITH moves AS MATERIALIZED (
+           SELECT a FROM jsonb_array_elements(data->'activity') a
+           UNION ALL SELECT a FROM jsonb_each(data->'archives') m CROSS JOIN LATERAL jsonb_array_elements(m.value) a
+        ), amounts AS MATERIALIZED (
+           SELECT a->>'id' AS id,a->>'correctsTransferId' AS original,l->>'date' AS expiry,
+                  webos_inventory.units(l->'qty',a->>'unit'='each') AS quantity
+           FROM moves CROSS JOIN LATERAL jsonb_array_elements(coalesce(a->'movedLots',
+              jsonb_build_array(jsonb_build_object('date','','qty',a->'moved')))) l
+           WHERE a->'transfer'='true' OR a?'correctsTransferId'
+        ), remaining AS (
+           SELECT coalesce(original,id) AS source,expiry,sum(quantity) FILTER(WHERE original IS NULL) AS moved,
+                  sum(quantity) FILTER(WHERE original IS NOT NULL) AS returned FROM amounts GROUP BY 1,2
+        ) SELECT FROM remaining WHERE returned>coalesce(moved,0)) THEN
+        RAISE EXCEPTION 'Inventory correction exceeds original transferred stock' USING ERRCODE='22023';
+    END IF;
+END
+$$;
+
 CREATE FUNCTION webos_inventory.validate_backup(backup jsonb) RETURNS void
 LANGUAGE plpgsql STABLE SET search_path=pg_catalog SET jit=off AS $$
 DECLARE data jsonb:=backup->'data'; collection text; product jsonb; bucket record; activity jsonb;
@@ -132,6 +173,7 @@ BEGIN
               SELECT FROM events GROUP BY id HAVING count(*)>1) THEN
         RAISE EXCEPTION 'Inventory activity was repeated across history buckets' USING ERRCODE='22023';
     END IF;
+    PERFORM webos_inventory.validate_transfers(data);
 END
 $$;
 

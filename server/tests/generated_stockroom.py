@@ -115,6 +115,18 @@ def verify(database, fixtures, posting_business=None):
             broken=json.loads(original)
             next(value for key,value in broken['journal'] if key=='inv:products:v2')[0]['quantity']+=1
             refused('22023',lambda:save('diverging.stockroom',broken))
+            transfer=next(row for row in candidate['backup']['data']['activity'] if row.get('transfer'))
+            corrected=deepcopy(candidate)
+            correction=deepcopy(transfer)
+            correction.update(id='transfer-correction-test',transfer=False,correctsTransferId=transfer['id'],moved=1,
+                              locationId=transfer['toLocationId'],toLocationId=transfer['locationId'])
+            corrected['backup']['data']['activity'].insert(0,correction)
+            with db.transaction(force_rollback=True):
+                assert json.loads(read(path,save(path,corrected,later)))==corrected
+            correction['correctsTransferId']='wrong-transfer'
+            refused('22023',lambda:save(path,corrected,later))
+            correction.update(correctsTransferId=transfer['id'],moved=transfer['moved']+1)
+            refused('22023',lambda:save(path,corrected,later))
             assert read(path,later)==later_bytes
             refused('42501',lambda:sql('SELECT 1 FROM webos_inventory.stock_fact LIMIT 1'))
 
@@ -146,7 +158,7 @@ def verify(database, fixtures, posting_business=None):
         db.rollback()
         return {'legacyProjects':names,'acceptedEditions':len(history),'typedLotThousandths':stocks,
                 'serializedStockroomBlobs':0,'originalImageBytesMatched':True,'staleAndMalformedSaveRejected':True,
-                'outsideAccessDenied':True,'testDataRolledBack':True,**posting}
+                'outsideAccessDenied':True,'transferCorrectionValidated':True,'testDataRolledBack':True,**posting}
 
 
 def verify_posting(sql,signed,login,save,read,refused,fixture,business):
