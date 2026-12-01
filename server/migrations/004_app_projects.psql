@@ -1,0 +1,267 @@
+BEGIN;
+
+-- Catalog stockrooms use the same native editions and team permissions as
+-- named stockroom files. No separate application documents are persisted.
+CREATE FUNCTION webos_inventory.list_projects(after_id uuid)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.list_app_projects('inventory/1-json-1',after_id);
+$$;
+
+CREATE FUNCTION webos_inventory.open_project(project_id uuid,expected text)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint,body bytea)
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT * FROM webos_files.open_app_project('inventory/1-json-1',project_id,expected);
+$$;
+
+CREATE FUNCTION webos_inventory.save_project(project_id uuid,project_title text,expected text,body bytea)
+RETURNS TABLE(id uuid,title text,revision text,digest text,size bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE saved record;
+BEGIN
+    IF body IS NULL OR octet_length(body) NOT BETWEEN 1 AND 33554432 THEN
+        RAISE EXCEPTION 'Expected a stockroom of at most 32 MiB' USING ERRCODE='22023';
+    END IF;
+    SELECT * INTO STRICT saved FROM webos_files.save_app_project('inventory/1-json-1',project_id,project_title,expected,body);
+    IF saved.size>33554432 THEN
+        RAISE EXCEPTION 'Generated stockroom exceeds 32 MiB' USING ERRCODE='22023';
+    END IF;
+    RETURN QUERY SELECT saved.id,saved.title,saved.revision,saved.digest,saved.size;
+END;
+$$;
+
+-- Resolve a catalog ID only within the authenticated manager's stockrooms.
+CREATE FUNCTION webos_inventory.catalog_stockroom(who text,item_id uuid)
+RETURNS webos_files.current_app_project LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE current webos_files.current_app_project;
+BEGIN
+    PERFORM webos_files.require_app_project('inventory/1-json-1','read');
+    SELECT p.* INTO current FROM webos_files.current_app_project p
+        WHERE (p.subject,p.id,p.codec)=(who,item_id,'inventory/1-json-1');
+    IF NOT FOUND THEN RAISE EXCEPTION 'Stockroom unavailable' USING ERRCODE='WF404'; END IF;
+    RETURN current;
+END
+$$;
+
+CREATE FUNCTION webos_inventory.stockroom_till_options(team uuid,names text[],item_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_teams.document_actor('inventory','read'); f record; doc jsonb;
+BEGIN
+    IF who<>webos_teams.manager(team) THEN RAISE EXCEPTION 'Stockroom manager required' USING ERRCODE='42501'; END IF;
+    IF item_id IS NULL THEN
+        SELECT * INTO STRICT f FROM webos_files.file_info(names);
+    ELSE
+        SELECT * INTO STRICT f FROM webos_inventory.catalog_stockroom(who,item_id);
+    END IF;
+    IF webos_teams.native_key('inventory',who,f.id,f.ordinal) IS NULL THEN
+        RAISE EXCEPTION 'Open an accepted stockroom first' USING ERRCODE='WF409'; END IF;
+    doc:=webos_inventory.read_native(who,f.id,f.ordinal);
+    RETURN jsonb_build_object('locations',doc#>'{backup,data,locations}',
+        'tills',(SELECT coalesce(jsonb_agg(jsonb_build_object('route',t.route,'name',coalesce(catalog.title,n.name::text),'connected',c.route IS NOT NULL,
+            'here',d.item=f.id,'location',CASE WHEN d.item=f.id THEN c.location END) ORDER BY coalesce(catalog.title,n.name::text),t.route),'[]')
+          FROM webos_pos.till t JOIN webos_teams.project p USING(business,project)
+          LEFT JOIN webos_files.location n ON (n.subject,n.id)=(p.owner_subject,p.item)
+          LEFT JOIN webos_files.app_project catalog ON (catalog.subject,catalog.id,catalog.codec)=
+              (p.owner_subject,p.item,'point-of-sale/1-json-1')
+          LEFT JOIN webos_inventory.till_route c ON c.route=t.route
+          LEFT JOIN webos_teams.project d ON (d.business,d.project)=(c.business,c.destination)
+          WHERE t.business=team AND p.owner_subject=who AND (n.id IS NOT NULL OR catalog.id IS NOT NULL)));
+END
+$$;
+
+CREATE FUNCTION webos_inventory.connect_stockroom_till(team uuid,names text[],item_id uuid,expected text,wanted uuid,shelf text) RETURNS uuid
+LANGUAGE plpgsql SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_teams.document_actor('inventory','replace'); f record; doc jsonb; dest uuid; bound webos_inventory.till_route;
+BEGIN
+    IF who<>webos_teams.manager(team) THEN RAISE EXCEPTION 'Stockroom manager required' USING ERRCODE='42501'; END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT EXISTS(SELECT FROM webos_pos.till t JOIN webos_teams.project p USING(business,project)
+                  WHERE t.route=wanted AND t.business=team AND p.owner_subject=who) THEN
+        RAISE EXCEPTION 'Till unavailable for this business' USING ERRCODE='42501'; END IF;
+    IF item_id IS NULL THEN
+        SELECT * INTO STRICT f FROM webos_files.file_info(names);
+    ELSE
+        SELECT * INTO STRICT f FROM webos_inventory.catalog_stockroom(who,item_id);
+    END IF;
+    IF expected IS DISTINCT FROM f.id::text||'.'||f.ordinal OR webos_teams.native_key('inventory',who,f.id,f.ordinal) IS NULL THEN
+        RAISE EXCEPTION 'Reopen the accepted stockroom before connecting a till' USING ERRCODE='WF409'; END IF;
+    doc:=webos_inventory.read_native(who,f.id,f.ordinal);
+    IF shelf IS NULL OR NOT EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,data,locations}') l WHERE l->>'id'=shelf) THEN
+        RAISE EXCEPTION 'Select a current stockroom location' USING ERRCODE='22023'; END IF;
+    dest:=CASE WHEN item_id IS NULL THEN webos_teams.bind_project(team,names,expected,'inventory')
+        ELSE webos_teams.bind_app_project(team,item_id,expected,'inventory/1-json-1') END;
+    SELECT * INTO bound FROM webos_inventory.till_route WHERE route=wanted;
+    IF FOUND THEN
+        IF (bound.business,bound.destination,bound.location) IS DISTINCT FROM (team,dest,shelf) THEN
+            RAISE EXCEPTION 'Till has an existing destination' USING ERRCODE='WF409'; END IF;
+        RETURN wanted;
+    END IF;
+    IF NOT EXISTS(SELECT FROM webos_pos.stock_mapping WHERE route=wanted)
+       OR EXISTS(SELECT FROM webos_pos.stock_mapping m WHERE m.route=wanted AND NOT EXISTS(
+            SELECT FROM jsonb_array_elements(doc#>'{backup,data,products}') p
+            WHERE lower(btrim(p->>'sku'))=lower(m.sku) AND webos_inventory.same_unit(m.unit,p->>'unit')
+              AND NOT coalesce((p->>'archived')::boolean,false) AND p->>'kit' IS DISTINCT FROM 'sell')) THEN
+        RAISE EXCEPTION 'Add each mapped till SKU with its matching unit to this stockroom' USING ERRCODE='22023'; END IF;
+    INSERT INTO webos_inventory.till_route VALUES(wanted,team,dest,shelf);
+    INSERT INTO webos_inventory.till_product
+    SELECT wanted,m.sku,p->>'id' FROM webos_pos.stock_mapping m
+    JOIN LATERAL jsonb_array_elements(doc#>'{backup,data,products}') p ON lower(btrim(p->>'sku'))=lower(m.sku)
+    WHERE m.route=wanted;
+    RETURN wanted;
+END
+$$;
+
+CREATE FUNCTION webos_inventory.stockroom_posting_status(team uuid,names text[],item_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_teams.document_actor('inventory','read'); f record;
+BEGIN
+    IF who<>webos_teams.manager(team) THEN RAISE EXCEPTION 'Stockroom manager required' USING ERRCODE='42501'; END IF;
+    IF item_id IS NULL THEN
+        SELECT * INTO STRICT f FROM webos_files.file_info(names);
+    ELSE
+        SELECT * INTO STRICT f FROM webos_inventory.catalog_stockroom(who,item_id);
+    END IF;
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('event',e.id,'day',e.day,'source',e.source_key,
+        'revision',d.item::text||'.'||d.ordinal,'issue',pending.reason,'original',e.original)
+        ORDER BY e.day,e.source_key,e.id),'[]')
+      FROM webos_inventory.till_route r JOIN webos_teams.project p ON (p.business,p.project)=(r.business,r.destination)
+      JOIN webos_pos.stock_event e USING(route) LEFT JOIN webos_inventory.delivery d ON d.event=e.id
+      LEFT JOIN webos_inventory.retry pending ON pending.event=e.id
+      WHERE (p.business,p.owner_subject,p.item)=(team,who,f.id));
+END
+$$;
+
+CREATE OR REPLACE FUNCTION webos_inventory.deliver(team uuid,wanted uuid) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_teams.manager(team); destination webos_teams.project; cfg webos_inventory.till_route;
+    event webos_pos.stock_event; posted webos_inventory.delivery; f record; path text[];
+    project_title text; accepted_ordinal bigint;
+    doc jsonb; source_ms bigint; source_row record; shelf jsonb; line record; product jsonb; product_position integer;
+    history jsonb:='[]'; activity jsonb; local_zone text; body bytea;
+BEGIN
+    IF NOT webos_files.preview_available('inventory') THEN RAISE EXCEPTION 'Inventory preview unavailable' USING ERRCODE='42501'; END IF;
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT e.* INTO event FROM webos_pos.stock_event e JOIN webos_inventory.till_route r USING(route)
+        WHERE e.id=wanted AND r.business=team;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Stock delivery unavailable' USING ERRCODE='42501'; END IF;
+    SELECT * INTO STRICT cfg FROM webos_inventory.till_route WHERE route=event.route;
+    SELECT * INTO STRICT destination FROM webos_teams.project p
+        WHERE (p.business,p.project,p.kind)=(team,cfg.destination,'inventory');
+    IF destination.owner_subject<>who THEN RAISE EXCEPTION 'Stockroom owner required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO posted FROM webos_inventory.delivery WHERE delivery.event=wanted;
+    IF FOUND THEN RETURN posted.item::text||'.'||posted.ordinal; END IF;
+    IF event.original IS NOT NULL AND NOT EXISTS(SELECT FROM webos_inventory.delivery d WHERE d.event=event.original) THEN
+        RAISE EXCEPTION 'Original stock movement is pending' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_pos.stock_event earlier JOIN webos_pos.acceptance a USING(route,source_key)
+         JOIN webos_pos.acceptance current ON (current.route,current.source_key)=(event.route,event.source_key)
+         JOIN webos_exchange.revision_info old ON old.revision=a.revision
+         JOIN webos_exchange.revision_info chosen ON chosen.revision=current.revision
+         WHERE earlier.route=event.route AND old.ordinal<chosen.ordinal
+           AND NOT EXISTS(SELECT FROM webos_inventory.delivery d WHERE d.event=earlier.id)) THEN
+        RAISE EXCEPTION 'Earlier stock movement for this till is pending' USING ERRCODE='WF409'; END IF;
+    SELECT p.title,p.id,p.ordinal,p.digest INTO f FROM webos_files.current_app_project p
+        WHERE (p.subject,p.id,p.codec)=(who,destination.item,'inventory/1-json-1');
+    IF FOUND THEN
+        project_title:=f.title;
+    ELSE
+        WITH RECURSIVE names(id,parent,route_path) AS (
+            SELECT l.id,l.parent,ARRAY[l.name] FROM webos_files.location l WHERE (l.subject,l.id)=(who,destination.item)
+            UNION ALL SELECT l.id,l.parent,l.name||n.route_path FROM webos_files.location l JOIN names n ON n.parent=l.id WHERE l.subject=who
+        ) SELECT route_path INTO STRICT path FROM names WHERE parent IS NULL;
+        SELECT * INTO STRICT f FROM webos_files.file_info(path);
+    END IF;
+    IF webos_teams.native_key('inventory',who,f.id,f.ordinal) IS NULL THEN
+        RAISE EXCEPTION 'Accepted destination stockroom unavailable' USING ERRCODE='WF409'; END IF;
+    doc:=webos_inventory.read_native(who,f.id,f.ordinal);
+    SELECT l INTO shelf FROM jsonb_array_elements(doc#>'{backup,data,locations}') l WHERE l->>'id'=cfg.location;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Configured stockroom location is unavailable' USING ERRCODE='WF409'; END IF;
+    SELECT a.actor,info.subject,info.id,info.ordinal,t.zone INTO STRICT source_row
+       FROM webos_pos.acceptance a JOIN webos_pos.till t USING(route)
+       JOIN webos_exchange.revision_info info ON info.revision=a.revision
+       WHERE (a.route,a.source_key)=(event.route,event.source_key);
+    SELECT (CASE WHEN r.phase='void' THEN r.receipt->>'voidedAt' ELSE r.receipt->>'at' END)::bigint INTO STRICT source_ms
+       FROM webos_pos.posting_facts(webos_pos.read_native(source_row.subject,source_row.id,source_row.ordinal),source_row.zone) r
+       WHERE r.source_key=event.source_key;
+    local_zone:=coalesce(nullif(shelf->>'timeZone',''),source_row.zone);
+    FOR line IN SELECT l.*,m.product FROM webos_pos.stock_line l LEFT JOIN webos_inventory.till_product m
+           ON (m.route,m.sku)=(event.route,l.sku) WHERE l.event=wanted ORDER BY l.sku LOOP
+        SELECT p.value,(p.n-1)::integer INTO product,product_position
+            FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY p(value,n)
+            WHERE p.value->>'id'=line.product AND lower(btrim(p.value->>'sku'))=lower(line.sku)
+            AND webos_inventory.same_unit(line.unit,p.value->>'unit') AND NOT coalesce((p.value->>'archived')::boolean,false)
+            AND p.value->>'kit' IS DISTINCT FROM 'sell';
+        IF NOT FOUND THEN RAISE EXCEPTION 'Mapped Inventory product or unit is unavailable' USING ERRCODE='WF409'; END IF;
+        product:=webos_inventory.apply_movement(product,cfg.location,line.quantity,source_ms);
+        doc:=jsonb_set(doc,ARRAY['backup','data','products',product_position::text],product);
+        activity:=jsonb_build_object('id','pos-'||wanted||'-'||substr(encode(sha256(convert_to(line.sku,'UTF8')),'hex'),1,16),
+            'at',source_ms,'kind',CASE WHEN line.quantity<0 THEN 'remove' ELSE 'add' END,'productId',product->'id',
+            'name',product->'name','unit',product->'unit','delta',trim_scale(line.quantity),
+            'quantity',coalesce(product->'stock'->cfg.location,'0'),'locationId',cfg.location,'locationName',shelf->'name',
+            'reason',CASE WHEN line.quantity<0 THEN 'sold' ELSE 'return' END,'note','Point of Sale '||event.source_key,
+            'timeZone',local_zone,'localDate',(to_timestamp(source_ms::numeric/1000) AT TIME ZONE local_zone)::date);
+        history:=history||jsonb_build_array(activity);
+    END LOOP;
+    IF history='[]' THEN RAISE EXCEPTION 'Stock event has no quantity' USING ERRCODE='22023'; END IF;
+    doc:=jsonb_set(doc,'{backup,data,activity}',history||(doc#>'{backup,data,activity}'));
+    body:=convert_to(doc::text,'UTF8');
+    IF project_title IS NULL THEN
+        SELECT result.ordinal INTO STRICT accepted_ordinal
+        FROM webos_files.accept_file(path,f.digest,body,encode(sha256(body),'hex'),f.id::text||'.'||f.ordinal) result;
+    ELSE
+        SELECT split_part(result.revision,'.',2)::bigint INTO STRICT accepted_ordinal
+        FROM webos_inventory.save_project(f.id,project_title,f.id::text||'.'||f.ordinal,body) result;
+    END IF;
+    IF accepted_ordinal<>f.ordinal+1 THEN
+        RAISE EXCEPTION 'Stock delivery yielded no new edition' USING ERRCODE='WF409';
+    END IF;
+    INSERT INTO webos_inventory.delivery VALUES(wanted,who,f.id,accepted_ordinal);
+    INSERT INTO webos_inventory.delivery_entry
+    SELECT wanted,a->>'id',sha256(convert_to(a::text,'UTF8')) FROM jsonb_array_elements(history) a;
+    RETURN f.id::text||'.'||accepted_ordinal;
+END
+$$;
+
+-- Keep the named Files commands available alongside the catalog commands.
+CREATE OR REPLACE FUNCTION webos_inventory.till_options(team uuid,names text[]) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_inventory.stockroom_till_options(team,names,NULL);
+$$;
+
+CREATE FUNCTION webos_inventory.catalog_till_options(team uuid,item_id uuid) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_inventory.stockroom_till_options(team,NULL,item_id);
+$$;
+
+CREATE OR REPLACE FUNCTION webos_inventory.connect_till(team uuid,names text[],expected text,wanted uuid,shelf text)
+RETURNS uuid LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_inventory.connect_stockroom_till(team,names,NULL,expected,wanted,shelf);
+$$;
+
+CREATE FUNCTION webos_inventory.connect_catalog_till(team uuid,item_id uuid,expected text,wanted uuid,shelf text)
+RETURNS uuid LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_inventory.connect_stockroom_till(team,NULL,item_id,expected,wanted,shelf);
+$$;
+
+CREATE OR REPLACE FUNCTION webos_inventory.posting_status(team uuid,names text[]) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_inventory.stockroom_posting_status(team,names,NULL);
+$$;
+
+CREATE FUNCTION webos_inventory.catalog_posting_status(team uuid,item_id uuid) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_inventory.stockroom_posting_status(team,NULL,item_id);
+$$;
+
+REVOKE ALL ON FUNCTION webos_inventory.catalog_stockroom(text,uuid),
+    webos_inventory.stockroom_till_options(uuid,text[],uuid),
+    webos_inventory.connect_stockroom_till(uuid,text[],uuid,text,uuid,text),
+    webos_inventory.stockroom_posting_status(uuid,text[],uuid),
+    webos_inventory.catalog_till_options(uuid,uuid),webos_inventory.connect_catalog_till(uuid,uuid,text,uuid,text),
+    webos_inventory.catalog_posting_status(uuid,uuid),
+    webos_inventory.list_projects(uuid),webos_inventory.open_project(uuid,text),
+    webos_inventory.save_project(uuid,text,text,bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_inventory.catalog_till_options(uuid,uuid),
+    webos_inventory.connect_catalog_till(uuid,uuid,text,uuid,text),webos_inventory.catalog_posting_status(uuid,uuid),
+    webos_inventory.list_projects(uuid),webos_inventory.open_project(uuid,text),
+    webos_inventory.save_project(uuid,text,text,bytea) TO :"files_role";
+COMMIT;

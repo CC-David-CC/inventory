@@ -12,9 +12,11 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database, fixtures, posting_business=None):
+def verify(database, fixtures, posting_business=None, *, catalog=False, runtime_role='webos_qa_files'):
     if not database.startswith('webos_qa_'):
         raise ValueError('Expected a private QA database')
+    if runtime_role not in ('webos_qa_files','webos_live_files'):
+        raise ValueError('Expected a non-owner Files runtime role')
     with psycopg.connect(dbname=database) as db:
         sql = db.execute
         tree, admission = sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t '
@@ -38,7 +40,7 @@ def verify(database, fixtures, posting_business=None):
         @contextmanager
         def signed(actor):
             with db.transaction():
-                sql('SET LOCAL ROLE webos_qa_files')
+                sql('SET LOCAL ROLE '+runtime_role)
                 assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
                 names = ('subject','session','key_x','key_y','tree_epoch','admission_epoch')
                 for key,value in zip(names,actor,strict=True):
@@ -86,12 +88,12 @@ def verify(database, fixtures, posting_business=None):
                 names.append(name)
             path, first, first_bytes, original=reopened['06-beekeeper/Stock - Reference.stockroom']
             candidate=json.loads(first_bytes)
-            catalog=candidate['backup']['data']['products']
+            products=candidate['backup']['data']['products']
             shelf=candidate['backup']['data']['locations'][0]['id']
-            new=deepcopy(catalog[0]); new.update(id='inventory-lot-test',name='Wax',sku='WAX-TEST',unit='kg',
+            new=deepcopy(products[0]); new.update(id='inventory-lot-test',name='Wax',sku='WAX-TEST',unit='kg',
                 trackExpiry=True,quantity=3.125,stock={shelf:3.125},locationId=shelf,price=12.51,imagePath=photo_path,
                 lots={shelf:[{'date':'2027-06-11','qty':1.125},{'date':'','qty':2}]})
-            catalog.append(new)
+            products.append(new)
             candidate['photos']=[{'path':photo_path,'type':'image/png','size':len(picture)}]
             candidate['files']={photo_path:b64encode(picture).decode()}
             archived=deepcopy(candidate['backup']); archived['exportedAt']=1796120000000
@@ -153,7 +155,7 @@ def verify(database, fixtures, posting_business=None):
         posting={}
         if posting_business:
             raw=b64decode(fixtures['06-beekeeper/Stock - Start.stockroom'])
-            posting=verify_posting(sql,signed,login,save,read,refused,raw,posting_business)
+            posting=verify_posting(sql,signed,login,save,read,refused,raw,posting_business,catalog=catalog)
         sql('SET CONSTRAINTS ALL IMMEDIATE')
         db.rollback()
         return {'legacyProjects':names,'acceptedEditions':len(history),'typedLotThousandths':stocks,
@@ -161,7 +163,7 @@ def verify(database, fixtures, posting_business=None):
                 'outsideAccessDenied':True,'transferCorrectionValidated':True,'testDataRolledBack':True,**posting}
 
 
-def verify_posting(sql,signed,login,save,read,refused,fixture,business):
+def verify_posting(sql,signed,login,save,read,refused,fixture,business,*,catalog=False):
     manager=login(sql("SELECT subject FROM webos_teams.member WHERE business=%s AND role='manager'",
                       (business,)).fetchone()[0],True)
     rows=sql("""SELECT line.quantity::int,e.route,a.actor,e.id FROM webos_pos.stock_event e
@@ -173,24 +175,48 @@ def verify_posting(sql,signed,login,save,read,refused,fixture,business):
     assert route_a==return_route and route_a!=route_b and worker_a!=worker_b
     worker=login(worker_a,True)
     name='Recorded sales stockroom.stockroom'
+    items={}
 
     def revision(row):
         return f'{row[0]}.{row[1]}'
 
+    def item(path):
+        return items.setdefault(path,uuid4())
+
+    def save_book(path,body,prior=None):
+        if not catalog:
+            return save(path,body,prior)
+        payload=json.dumps(body).encode() if isinstance(body,dict) else body
+        project, _, token, digest, size=sql('SELECT * FROM webos_inventory.save_project(%s,%s,%s,%s)',
+            (item(path),path,revision(prior) if prior else None,payload)).fetchone()
+        return project,int(token.rsplit('.',1)[1]),digest,size
+
+    def read_book(path,row):
+        if catalog:
+            return sql('SELECT body FROM webos_inventory.open_project(%s,%s)',(item(path),revision(row))).fetchone()[0]
+        return read(path,row)
+
     def current():
+        if catalog:
+            project, _, token, digest, size, _ = sql('SELECT * FROM webos_inventory.open_project(%s,NULL)',(item(name),)).fetchone()
+            return project,int(token.rsplit('.',1)[1]),digest,size
         return sql('SELECT * FROM webos_files.file_info(%s)',([name],)).fetchone()
 
     def options():
-        return sql('SELECT webos_inventory.till_options(%s,%s)',(business,[name])).fetchone()[0]
+        query='catalog_till_options' if catalog else 'till_options'
+        return sql(f'SELECT webos_inventory.{query}(%s,%s)',(business,item(name) if catalog else [name])).fetchone()[0]
 
     def connect(row,route,shelf):
-        return sql('SELECT webos_inventory.connect_till(%s,%s,%s,%s,%s)',(business,[name],revision(row),route,shelf)).fetchone()[0]
+        query='connect_catalog_till' if catalog else 'connect_till'
+        return sql(f'SELECT webos_inventory.{query}(%s,%s,%s,%s,%s)',
+                   (business,item(name) if catalog else [name],revision(row),route,shelf)).fetchone()[0]
 
     def advance():
         return sql('SELECT webos_inventory.advance()').fetchone()[0]
 
     def status():
-        return sql('SELECT webos_inventory.posting_status(%s,%s)',(business,[name])).fetchone()[0]
+        query='catalog_posting_status' if catalog else 'posting_status'
+        return sql(f'SELECT webos_inventory.{query}(%s,%s)',(business,item(name) if catalog else [name])).fetchone()[0]
 
     with signed(worker):
         refused('42501',options)
@@ -198,17 +224,19 @@ def verify_posting(sql,signed,login,save,read,refused,fixture,business):
         refused('42501',lambda:sql('SELECT webos_inventory.deliver(%s,%s)',(business,event_a)))
 
     with signed(manager):
-        imported=save(name,fixture)
-        doc=json.loads(read(name,imported))
+        imported=save_book(name,fixture)
+        doc=json.loads(read_book(name,imported))
         doc['projectId']=str(uuid4())
-        catalog=doc['backup']['data']['products']
+        products=doc['backup']['data']['products']
         a,b=(location['id'] for location in doc['backup']['data']['locations'])
-        notebook=deepcopy(catalog[0]); notebook.update(id='notebook-for-pos',name='Pocket notebook',sku='NOTEBOOK',unit='each',
+        notebook=deepcopy(products[0]); notebook.update(id='notebook-for-pos',name='Pocket notebook',sku='NOTEBOOK',unit='each',
             trackExpiry=False,stock={a:1,b:2},quantity=3,locationId=a)
-        catalog.append(notebook)
+        products.append(notebook)
         name='Notebook till integration.stockroom'
-        opening=save(name,doc)
-        assert {t['route'] for t in options()['tills']}=={str(route_a),str(route_b)}
+        opening=save_book(name,doc)
+        tills=options()['tills']
+        assert {t['route'] for t in tills}=={str(route_a),str(route_b)}
+        assert len({t['name'] for t in tills})==2 and all(t['name'] for t in tills)
         refused('22023',lambda:connect(opening,route_a,'missing-location'))
         assert connect(opening,route_a,a)==route_a and connect(opening,route_a,a)==route_a
         refused('WF409',lambda:connect(opening,route_a,b))
@@ -217,7 +245,7 @@ def verify_posting(sql,signed,login,save,read,refused,fixture,business):
         assert failed['revision'] is None and 'Insufficient stock' in failed['issue']
         assert advance()>0
         notebook.update(stock={a:10,b:2},quantity=12)
-        supplied=save(name,doc,opening)
+        supplied=save_book(name,doc,opening)
         refused('WF409',lambda:connect(opening,route_b,b))
         assert connect(supplied,route_b,b)==route_b
 
@@ -228,7 +256,7 @@ def verify_posting(sql,signed,login,save,read,refused,fixture,business):
         assert advance() is None
         accepted=current()
         assert accepted[1]==5
-        rebuilt=json.loads(read(name,accepted))
+        rebuilt=json.loads(read_book(name,accepted))
         stored=next(p for p in rebuilt['backup']['data']['products'] if p['id']=='notebook-for-pos')
         assert stored['stock']=={a:8,b:1} and stored['quantity']==9
         history=[row for row in rebuilt['backup']['data']['activity'] if row['id'].startswith('pos-')]
@@ -237,13 +265,19 @@ def verify_posting(sql,signed,login,save,read,refused,fixture,business):
         assert {row['event'] for row in proofs}=={str(event_a),str(event_b),str(return_event)}
         assert all(row['revision'] and row['issue'] is None for row in proofs)
         assert next(row['original'] for row in proofs if row['event']==str(return_event))==str(event_a)
-        refused('WF409',lambda:save(name,doc,accepted))
+        refused('WF409',lambda:save_book(name,doc,accepted))
         altered=deepcopy(rebuilt)
         next(row for row in altered['backup']['data']['activity'] if row['id'].startswith('pos-'))['delta']=1000
-        refused('WF409',lambda:save(name,altered,accepted))
-        assert read(name,accepted)==read(name,current())
-        copied=save('Reopened independent original.stockroom',doc)
+        refused('WF409',lambda:save_book(name,altered,accepted))
+        assert read_book(name,accepted)==read_book(name,current())
+        copied=save_book('Reopened independent original.stockroom',doc)
         assert copied[0]!=accepted[0] and advance() is None and current()[:3]==accepted[:3]
+    if catalog:
+        with signed(worker):
+            refused('WF404',lambda:sql('SELECT * FROM webos_inventory.open_project(%s,NULL)',(accepted[0],)))
+        assert sql('SELECT count(*) FROM webos_files.location WHERE id=ANY(%s)',(list(items.values()),)).fetchone()==(0,)
+        assert sql('SELECT count(*) FROM webos_files.revision WHERE id=ANY(%s) AND opaque_digest IS NOT NULL',
+                   (list(items.values()),)).fetchone()==(0,)
     order=sql('SELECT event::text,ordinal FROM webos_inventory.delivery WHERE item=%s ORDER BY ordinal',
               (accepted[0],)).fetchall()
     assert len(order)==3 and dict(order)[str(event_a)]<dict(order)[str(return_event)]
@@ -254,7 +288,7 @@ def verify_posting(sql,signed,login,save,read,refused,fixture,business):
     assert after_sale['lots'][a]==[{'date':'2027-07-01','qty':1.5},{'date':'','qty':1}]
     after_return=sql('SELECT webos_inventory.apply_movement(%s::jsonb,%s,0.125,2)',(json.dumps(after_sale),a)).fetchone()[0]
     assert after_return['lots'][a]==[{'date':'2027-07-01','qty':1.5},{'date':'','qty':1.125}]
-    return {'stockMovements':[-3,-1,1],'closingLocationBalances':[8,1],'receivingRevisions':[3,4,5],
+    return {'catalogStockroom':catalog,'stockMovements':[-3,-1,1],'closingLocationBalances':[8,1],'receivingRevisions':[3,4,5],
             'insufficientStockRetried':True,'nonRestockReturnOmitted':True,'repeatDeliveryAndCopyDidNotApplyAgain':True,
             'finishedPostingProtectedFromReplace':True,'measuredExpirySaleAndReturnMatched':True}
 
