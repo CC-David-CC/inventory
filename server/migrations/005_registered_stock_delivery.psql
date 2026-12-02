@@ -1,0 +1,36 @@
+BEGIN;
+
+-- Delivery requires current Team eligibility and an owner-managed stockroom.
+CREATE OR REPLACE FUNCTION webos_inventory.advance() RETURNS double precision
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); selected record; issue text;
+BEGIN
+    IF NOT webos_files.preview_available('inventory') OR NOT webos_teams.available_to(who) THEN RETURN NULL; END IF;
+    SELECT r.business,e.id,retry.retry_after INTO selected
+      FROM webos_inventory.till_route r JOIN webos_pos.stock_event e USING(route)
+      JOIN webos_pos.acceptance a USING(route,source_key) JOIN webos_exchange.revision_info src ON src.revision=a.revision
+      JOIN webos_teams.project p ON (p.business,p.project)=(r.business,r.destination)
+      JOIN webos_teams.member m ON (m.business,m.subject,m.role)=(r.business,p.owner_subject,'manager')
+      LEFT JOIN webos_inventory.retry retry ON retry.event=e.id
+      WHERE p.owner_subject=who AND NOT EXISTS(SELECT FROM webos_inventory.delivery d WHERE d.event=e.id)
+        AND (e.original IS NULL OR EXISTS(SELECT FROM webos_inventory.delivery d WHERE d.event=e.original))
+        AND NOT EXISTS(SELECT FROM webos_pos.stock_event pending JOIN webos_pos.acceptance earlier USING(route,source_key)
+           JOIN webos_exchange.revision_info info ON info.revision=earlier.revision
+           WHERE pending.route=e.route AND info.ordinal<src.ordinal
+             AND NOT EXISTS(SELECT FROM webos_inventory.delivery d WHERE d.event=pending.id))
+      ORDER BY retry.retry_after NULLS FIRST,src.ordinal,e.day,e.id LIMIT 1;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF selected.retry_after>clock_timestamp() THEN RETURN greatest(0,extract(epoch FROM selected.retry_after-clock_timestamp())); END IF;
+    BEGIN
+        PERFORM webos_inventory.deliver(selected.business,selected.id);
+        DELETE FROM webos_inventory.retry WHERE event=selected.id;
+    EXCEPTION WHEN SQLSTATE 'WF409' OR SQLSTATE 'WF404' OR SQLSTATE '22023' OR SQLSTATE '53100' THEN
+        GET STACKED DIAGNOSTICS issue=MESSAGE_TEXT;
+        INSERT INTO webos_inventory.retry VALUES(selected.id,issue,clock_timestamp()+interval '15 seconds')
+            ON CONFLICT(event) DO UPDATE SET reason=excluded.reason,retry_after=excluded.retry_after;
+    END;
+    RETURN 0;
+END
+$$;
+
+COMMIT;

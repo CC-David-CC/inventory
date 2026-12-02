@@ -12,7 +12,7 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database, fixtures, posting_business=None, *, catalog=False, runtime_role='webos_qa_files'):
+def verify(database, fixtures, posting_business=None, *, catalog=False, runtime_role='webos_qa_files', registered=False):
     if not database.startswith('webos_qa_'):
         raise ValueError('Expected a private QA database')
     if runtime_role not in ('webos_qa_files','webos_live_files'):
@@ -21,13 +21,19 @@ def verify(database, fixtures, posting_business=None, *, catalog=False, runtime_
         sql = db.execute
         tree, admission = sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t '
                               'CROSS JOIN webos_files.admission_authority a').fetchone()
+        if registered:
+            sql("INSERT INTO webos_files.released_app VALUES('inventory')")
+            sql('INSERT INTO webos_teams.registered_access VALUES(true)')
 
         def login(subject, enrolled):
             session = str(uuid4())
             x, y = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
             sql('INSERT INTO webos_identity.registered_session VALUES(%s,%s,%s,0,%s,%s,%s)',
                 (secrets.token_urlsafe(32),session,subject,int(time.time())+300,x,y))
-            if enrolled:
+            if registered:
+                sql("DELETE FROM webos_files.app_preview WHERE (app,subject)=('inventory',%s)",(subject,))
+                sql('DELETE FROM webos_teams.enrolled WHERE subject=%s',(subject,))
+            elif enrolled:
                 sql("INSERT INTO webos_files.app_preview VALUES('inventory',%s) ON CONFLICT DO NOTHING",(subject,))
             return subject,session,x,y,tree,admission
 
@@ -136,7 +142,11 @@ def verify(database, fixtures, posting_business=None, *, catalog=False, runtime_
             refused('WF409',lambda:read(path,later))
             assert read(path,save(path,later_bytes))==later_bytes
         with signed(ordinary):
-            refused('42501',lambda:save('outside.stockroom',original))
+            if registered:
+                refused('WF409',lambda:read(path,later))
+                assert json.loads(read('outside.stockroom',save('outside.stockroom',original)))['backup']==json.loads(original)['backup']
+            else:
+                refused('42501',lambda:save('outside.stockroom',original))
 
         history=sql('SELECT ordinal,codec,opaque_digest,webos_files.revision_bytes(subject,id,ordinal) '
                     'FROM webos_files.revision WHERE (subject,id)=(%s,%s) ORDER BY ordinal',(owner[0],first[0])).fetchall()
