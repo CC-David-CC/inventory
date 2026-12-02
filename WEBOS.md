@@ -14,6 +14,8 @@ Sign in as a manager and save the stockroom from Inventory. In **Stock posting**
 
 Pending configured movements keep exhausted destination owners eligible to finish delivery. Stock acceptance and expiry lock the same account row. A producer receives a conflict when it tries to queue a new stock movement for a retired destination. Removing a never-used retired till also removes its unused stock mapping.
 
+Stock balances depend on the project, restore scope, product, location, expiry and accepted period. An accepted delivery points to one exact stockroom edition and can have separate activity rows by SKU. At retirement, completed counts, committed activity, purchase decisions, and changes to live stock stay at their original accepted revisions. Receipt editions keep their original photo bytes. Cleanup removes unissued draft editions, unused destination mappings and unreferenced photos. A current read grant can recover an explicitly shared stockroom as a read-only copy.
+
 ## Physical phone replay
 
 1. Choose Office → Inventory. Create two locations. Add a product with opening stock of 12 in the first location and attach a test image.

@@ -22,8 +22,8 @@ def verify(database, fixtures, posting_business=None, *, catalog=False, runtime_
         tree, admission = sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t '
                               'CROSS JOIN webos_files.admission_authority a').fetchone()
         if registered:
-            sql("INSERT INTO webos_files.released_app VALUES('inventory')")
-            sql('INSERT INTO webos_teams.registered_access VALUES(true)')
+            sql("INSERT INTO webos_files.released_app VALUES('inventory') ON CONFLICT DO NOTHING")
+            sql('INSERT INTO webos_teams.registered_access VALUES(true) ON CONFLICT DO NOTHING')
 
         def login(subject, enrolled):
             session = str(uuid4())
@@ -301,6 +301,315 @@ def verify_posting(sql,signed,login,save,read,refused,fixture,business,*,catalog
     return {'catalogStockroom':catalog,'stockMovements':[-3,-1,1],'closingLocationBalances':[8,1],'receivingRevisions':[3,4,5],
             'insufficientStockRetried':True,'nonRestockReturnOmitted':True,'repeatDeliveryAndCopyDidNotApplyAgain':True,
             'finishedPostingProtectedFromReplace':True,'measuredExpirySaleAndReturnMatched':True}
+
+
+def verify_retirement(database, stockroom, opening, closing, *, catalog=False, migration=None):
+    expected = ('webos_qa_retired_pos_package01',239) if migration else ('webos_qa_retired_inventory_package01',240)
+    if database != expected[0]:
+        raise ValueError('Use the isolated Inventory retirement restore')
+    checks=[]
+    with psycopg.connect(dbname=database) as db:
+        sql=db.execute
+        sql("SET LOCAL statement_timeout='65s'")
+        assert sql('SELECT count(*) FROM webos_release.migration').fetchone()==(expected[1],)
+        if migration:
+            sql('SET LOCAL ROLE webos_live_migrator')
+            sql(migration)
+            sql('RESET ROLE')
+        epochs=sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t '
+                   'CROSS JOIN webos_files.admission_authority a').fetchone()
+
+        def one(query,*args):
+            return sql(query,args).fetchone()[0]
+
+        def check(label,value):
+            assert value,label
+            checks.append(label)
+
+        def deny(label,state,action):
+            try:
+                with db.transaction():
+                    action()
+            except psycopg.Error as error:
+                assert error.sqlstate==state,(label,str(error))
+            else:
+                raise AssertionError(label)
+            checks.append(label)
+
+        def account():
+            subject,sid='user:'+str(uuid4()),str(uuid4())
+            x,y=(secrets.token_urlsafe(32) for _ in range(2))
+            sql('INSERT INTO webos_identity.account(subject,username,password_hash,created) VALUES(%s,%s,%s,1)',
+                (subject,'qastock'+uuid4().hex[:12],'synthetic-unusable-hash'))
+            sql('INSERT INTO webos_identity.registered_session VALUES(%s,%s,%s,0,%s,%s,%s)',
+                (secrets.token_urlsafe(32),sid,subject,int(time.time())+1600,x,y))
+            return subject,sid,x,y,*epochs
+
+        @contextmanager
+        def signed(identity, ready=True):
+            with db.transaction():
+                sql('SET LOCAL ROLE webos_live_files')
+                assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
+                for key,value in zip(('subject','session','key_x','key_y','tree_epoch','admission_epoch'),identity,strict=True):
+                    sql('SELECT set_config(%s,%s,true)',('webos_files.'+key,value))
+                if ready and one('SELECT webos_files.open_home()')=='pending':
+                    sql("SELECT webos_files.finish_tree_home(ARRAY['Documents'])")
+                yield
+                sql('RESET ROLE')
+
+        def renewal(query,*args):
+            with db.transaction():
+                sql('SET LOCAL ROLE webos_live_renewal')
+                assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
+                result=one(query,*args)
+                sql('RESET ROLE')
+                return result
+
+        def token(row):
+            return f'{row[0]}.{row[1]}'
+
+        def catalog_info(row):
+            item,_,revision,digest,size=row[:5]
+            return item,int(revision.rsplit('.',1)[1]),digest,size
+
+        def save(schema,name,doc,previous=None):
+            body=json.dumps(doc).encode()
+            if catalog:
+                return catalog_info(sql(f'SELECT * FROM {schema}.save_project(%s,%s,%s,%s)',
+                                        (previous[0] if previous else uuid4(),name,token(previous) if previous else None,body)).fetchone())
+            return sql('SELECT * FROM webos_files.accept_transfer(%s,%s,%s,%s,%s)',
+                       ([name],previous[2] if previous else None,body,sha256(body).hexdigest(),
+                        token(previous) if previous else None)).fetchone()[:4]
+
+        def read(schema,name,row):
+            if catalog:
+                return one(f'SELECT body FROM {schema}.open_project(%s,%s)',row[0],token(row))
+            return one('SELECT webos_files.open_generated(%s,%s,%s)',[name],*row[:2])
+
+        def head(schema,name,item):
+            if catalog:
+                return catalog_info(sql(f'SELECT * FROM {schema}.open_project(%s,NULL)',(item,)).fetchone())
+            return sql('SELECT * FROM webos_files.file_info(%s)',([name],)).fetchone()[:4]
+
+        owner,worker,outsider=account(),account(),account()
+        subject=owner[0]
+        business=uuid4()
+        app='webos_inventory'
+        room='Market stockroom.stockroom'
+        share_name='Shared market count.stockroom'
+        ledger_name='Market till ledger.accountingbook'
+        till_name='Current notebook till.posregister'
+        private_name='Private count draft.stockroom'
+        photo_path='inventory/images/stock-count-wax.webp'
+        draft_photo_path='inventory/images/notebook-for-pos.webp'
+        picture=b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jOioAAAAASUVORK5CYII=')
+        private_picture=picture+uuid4().bytes
+        old_picture=sha256(picture).hexdigest()
+        new_picture=sha256(private_picture).hexdigest()
+        collection={k:[] for k in one('SELECT webos_accounting.collections()')}
+        collection['accounts']=[{'id':'cash','type':'bank'},{'id':'sales','type':'income'}]
+        ledger={'app':'accounting','version':1,'projectId':str(uuid4()),'backup':{
+            'format':'puter-bookkeeping-backup','version':1,'settings':{'currency':'USD'},'collections':collection}}
+        account_map=json.dumps({'cash':'cash','sales':'sales'})
+        sku_map=json.dumps({opening['backup']['products'][0]['id']:'NOTEBOOK'})
+
+        def connect_till(name,row,book):
+            if catalog:
+                return one('SELECT webos_pos.connect_catalog_till(%s,NULL,%s,%s,NULL,%s,%s,%s,%s::jsonb,%s::jsonb)',
+                           business,row[0],token(row),book[0],token(book),'@primary',account_map,sku_map)
+            return one('SELECT webos_pos.connect_till(%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb)',
+                       business,[name],token(row),[ledger_name],token(book),'@primary',account_map,sku_map)
+
+        def connect_stock(name,row,route,shelf):
+            key='connect_catalog_till' if catalog else 'connect_till'
+            return one(f'SELECT webos_inventory.{key}(%s,%s,%s,%s,%s)',business,
+                       row[0] if catalog else [name],token(row),route,shelf)
+
+        def till_decisions(name,row):
+            operation='catalog_till_status' if catalog else 'till_status'
+            return one(f'SELECT webos_pos.{operation}(%s,%s)',business,
+                       row[0] if catalog else [name])['decisions']
+
+        def ordinals(row):
+            return [r[0] for r in sql('SELECT ordinal FROM webos_files.revision WHERE (subject,id)=(%s,%s) ORDER BY ordinal',
+                                      (subject,row[0]))]
+
+        def exact(row):
+            body=one('SELECT webos_files.revision_bytes(%s,%s,%s)',subject,*row[:2])
+            assert (sha256(body).hexdigest(),len(body))==row[2:4],row
+            return json.loads(body)
+
+        with signed(owner):
+            one("SELECT webos_teams.create_business(%s,'Synthetic market stockroom')",business)
+            one('SELECT webos_teams.set_worker(%s,%s,true)',business,worker[0])
+            initial=save(app,room,stockroom)
+            marked=json.loads(read(app,room,initial))
+            data=marked['backup']['data']
+            shelf=data['locations'][0]['id']
+            notebook=dict(deepcopy(data['products'][0]),id='notebook-for-pos',name='Pocket notebook',
+                          sku='NOTEBOOK',unit='each',trackExpiry=False,stock={shelf:10},quantity=10,locationId=shelf)
+            wax=dict(deepcopy(data['products'][0]),id='stock-count-wax',name='Cold-set wax',sku='COUNT-WAX',unit='kg',
+                     trackExpiry=True,stock={shelf:3.125},quantity=3.125,locationId=shelf,imagePath=photo_path,
+                     lots={shelf:[{'date':'2027-06-11','qty':1.125},{'date':'','qty':2}]})
+            data['products'] += [notebook,wax]
+            transfer=next(a for a in data['activity'] if a.get('transfer'))
+            data['activity'].remove(transfer)
+            data.setdefault('archives',{}).setdefault(transfer['localDate'][:7],[]).append(transfer)
+            counted={'id':'accepted-market-count','scope':{'locationId':shelf},'startedAt':1796001000000,
+                     'committedAt':1796002000000,'total':1,'counted':1,'skipped':0,'matched':1,'adjusted':0,
+                     'varied':0,'unitsOver':0,'unitsShort':0,'measured':0,'value':0,'lines':[]}
+            data['stocktakes'].append(counted)
+            marked['photos']=[{'path':photo_path,'type':'image/png','size':len(picture)}]
+            marked['files']={photo_path:b64encode(picture).decode()}
+            counted_row=save(app,room,marked,initial)
+            check('The completed count, archived transfer and exact lot sizes reopen together',
+                  json.loads(read(app,room,counted_row))==marked)
+
+            book=save('webos_accounting',ledger_name,ledger)
+            till=save('webos_pos',till_name,opening)
+            main_route=connect_till(till_name,till,book)
+            check('The physical stockroom receives the selected managed till route',
+                  connect_stock(room,counted_row,main_route,shelf)==main_route)
+            sale_doc=json.loads(read('webos_pos',till_name,till))
+            sale=next(row for day in closing['backup']['sales'].values() for row in day if row['type']=='sale')
+            sale_doc['backup']['sales'][sale['date'][:7]]=[sale]
+            sale_doc['backup']['settings']['nextReceipt']=sale['number']+1
+            save('webos_pos',till_name,sale_doc,till)
+            stock_event,=[r['stockEvent'] for r in till_decisions(till_name,till)]
+            check('One signed sale posts its journal and then applies one stock delivery',
+                  one('SELECT webos_accounting.advance()')==0 and one('SELECT webos_inventory.advance()')==0
+                  and one('SELECT webos_inventory.advance()') is None)
+            posted=head(app,room,counted_row[0])
+            received=json.loads(read(app,room,posted))
+            rebuilt=next(p for p in received['backup']['data']['products'] if p['id']==notebook['id'])
+            check('The posted sale takes the mapped shelf from ten notebooks to nine',
+                  rebuilt['quantity']==9 and rebuilt['stock']=={shelf:9})
+
+            pure=deepcopy(marked)
+            pure['projectId']=str(uuid4())
+            pure['workspace']={'stocktake':{'rows':[{'productId':notebook['id'],'counted':None}]},
+                               'takeout':None,'restorePoints':[]}
+            pure_data=pure['backup']['data']
+            for name in ('activity','orders','stocktakes','snapshots'):
+                pure_data[name]=[]
+            pure_data.pop('archives',None)
+            pure_data['products']=[dict(notebook,quantity=0,stock={},imagePath=draft_photo_path)]
+            pure['photos']=[{'path':draft_photo_path,'type':'image/png','size':len(private_picture)}]
+            pure['files']={draft_photo_path:b64encode(private_picture).decode()}
+            private=save(app,private_name,pure)
+            purchasing_name='Supplier history.stockroom'
+            purchasing=deepcopy(pure)
+            purchasing['projectId']=str(uuid4())
+            purchasing['photos']=[]
+            purchasing['files']={}
+            purchasing['workspace']={'stocktake':None,'takeout':None,'restorePoints':[]}
+            purchasing['backup']['data']['products'][0].pop('imagePath')
+            order={'id':'order-mkt-01','supplierId':None,'supplierName':'Fictional wholesaler','reference':'MKT-01',
+                   'status':'ordered','createdAt':1796001000000,'orderedAt':1796001000000,'receivedAt':None,
+                   'lines':[{'productId':notebook['id'],'unit':'each','qty':15,'received':0}]}
+            purchasing['backup']['data']['orders']=[order]
+            ordered=save(app,purchasing_name,purchasing)
+            order['status']='cancelled'
+            order['cancelledAt']=1796002000000
+            cancelled=save(app,purchasing_name,purchasing,ordered)
+            history_till='Imported historic till.posregister'
+            historic=deepcopy(closing)
+            historic['projectId']=str(uuid4())
+            historic['shop'].update(id='historic-import',name='Historic notebook till')
+            imported=save('webos_pos',history_till,historic)
+            dormant=connect_till(history_till,imported,head('webos_accounting',ledger_name,book[0]))
+            assert connect_stock(private_name,private,dormant,shelf)==dormant
+            check('Opening history kept a till origin without issuing a second stock event',
+                  till_decisions(history_till,imported)==[])
+
+            newer=deepcopy(received)
+            newer['workspace']['stocktake']={'rows':[{'productId':wax['id'],'expected':3.125,'counted':None}]}
+            newer['workspace']['takeout']={'lines':[{'id':'draft-wax','productId':wax['id'],'qty':0.125}]}
+            newer['photos'][0]['size']=len(private_picture)
+            newer['files'][photo_path]=b64encode(private_picture).decode()
+            draft=save(app,room,newer,posted)
+            check('The private count changes the revision and retains its temporary photo before cleanup',
+                  draft[1]>posted[1] and json.loads(read(app,room,draft))==newer)
+            shared=save(app,share_name,received)
+            if catalog:
+                granted=one("SELECT webos_teams.share_app_document('inventory',%s,%s,%s,%s,'edit')",
+                            business,shared[0],token(shared),worker[0])
+            else:
+                granted=one("SELECT webos_teams.share_document('inventory',%s,%s,%s,%s,'edit')",
+                            business,[share_name],token(shared),worker[0])
+            deny('Files runtime cannot purge Inventory project facts','42501',lambda:one(
+                'SELECT webos_inventory.purge_private_project(%s,%s)',subject,private[0]))
+
+        def purge():
+            return renewal('SELECT webos_credit.purge_retired_files(%s)',subject)
+
+        deny('Renewal cannot clean an active stockroom owner','42501',purge)
+        one('SELECT webos_credit.finish_signup(%s)',subject)
+        charge=str(uuid4())
+        one("SELECT webos_ledger.reserve_charge(%s,%s,9801,'Synthetic previous charge')",charge,subject)
+        one("SELECT webos_ledger.finish_charge(%s,%s,'posted')",charge,subject)
+        due=one('UPDATE webos_credit.account_lifetime SET paid_through='
+                'floor(extract(epoch FROM clock_timestamp()))-60 WHERE subject=%s RETURNING paid_through',subject)
+        check('The manager can retire after both destinations acknowledge the sale',
+              renewal('SELECT webos_credit.process_due(%s,%s)',subject,due)=='retiring')
+        check('Only the explicitly shared stockroom enters the team archive',sql(
+            "SELECT project,ordinal,digest FROM webos_teams.retired_project_entry WHERE subject=%s AND kind='inventory'",(subject,)
+        ).fetchall()==[(granted,shared[1],shared[2])])
+        swept=purge()
+        assert swept['removed']>=1 and swept['deferred']==0,swept
+        check('The private stockroom, its unused Stock link and temporary image are removed',
+              not ordinals(private) and not one('SELECT EXISTS(SELECT FROM webos_inventory.till_route WHERE route=%s)',dormant)
+              and not one('SELECT EXISTS(SELECT FROM webos_inventory.till_product WHERE route=%s)',dormant)
+              and not one('SELECT EXISTS(SELECT FROM webos_files.content WHERE digest=%s)',new_picture))
+        check('The historical till and its Accounting origin survive Stock unlinking',
+              exact(imported)['backup']['sales'] and one('SELECT EXISTS(SELECT FROM webos_pos.till WHERE route=%s)',dormant))
+        check('A placed purchase order and its cancellation survive even in an empty stockroom',
+              ordinals(cancelled)==[ordered[1],cancelled[1]]
+              and exact(ordered)['backup']['data']['orders'][0]['status']=='ordered'
+              and exact(cancelled)['backup']['data']['orders'][0]['status']=='cancelled')
+        check('Only the initial stock, applied count and delivered sale editions survive in the private stockroom',
+              ordinals(posted)==[initial[1],counted_row[1],posted[1]])
+        for kept in (initial,counted_row,posted,shared):
+            exact(kept)
+        checks.append('All retained inventory editions reconstruct their exact pre-retirement bytes')
+        check('The accepted count, archived transfer and both lots stay unchanged',
+              exact(counted_row)['backup']['data']['stocktakes']==[counted]
+              and exact(posted)['backup']['data']['archives']==received['backup']['data']['archives']
+              and sql('SELECT expires,quantity FROM webos_inventory.stock_fact WHERE (subject,item,scope,product)=(%s,%s,'
+                      '%s,%s) AND until IS NULL ORDER BY expires',(subject,posted[0],'',wax['id'])).fetchall()
+              ==[('',2000),('2027-06-11',1125)])
+        check('Original receipt data and image bytes remain available at the delivered edition',
+              one('SELECT bytes FROM webos_files.content WHERE digest=%s',old_picture)==picture
+              and one('SELECT ordinal FROM webos_inventory.delivery WHERE event=%s',stock_event)==posted[1]
+              and one('SELECT count(*) FROM webos_inventory.delivery_entry WHERE event=%s',stock_event)==1)
+        with signed(owner, ready=False):
+            deny('The retired manager cannot reopen the archived project from the old session','42501',
+                 lambda:read(app,room,posted))
+        with signed(outsider):
+            deny('An unrelated account cannot copy an archived stockroom','42501',lambda:one(
+                "SELECT webos_teams.take_app_document('inventory',%s,%s,'Guessed project',%s)",business,granted,uuid4()))
+        with signed(worker):
+            check('The worker’s prior edit grant is now a read-only archive',sql(
+                "SELECT project,permission,catalog FROM webos_teams.document_sources('inventory')"
+            ).fetchall()==[(granted,'read',catalog)])
+            copy_name='Recovered market count.stockroom'
+            if catalog:
+                copied=one("SELECT webos_teams.take_app_document('inventory',%s,%s,%s,%s)",business,granted,copy_name,uuid4())
+                body=one('SELECT body FROM webos_inventory.open_project(%s,NULL)',copied)
+                edit=lambda:one("SELECT webos_teams.submit_app_document('inventory',%s,%s,%s,%s,%s)",
+                                business,granted,copied,f'{copied}.1',token(shared))
+            else:
+                copied=one("SELECT webos_teams.take_document('inventory',%s,%s,%s,%s)",business,granted,copy_name,uuid4())
+                body=one('SELECT webos_files.open_generated(%s,%s,1)',[copy_name],copied)
+                edit=lambda:one("SELECT webos_teams.submit_document('inventory',%s,%s,%s,%s,%s)",
+                                business,granted,[copy_name],f'{copied}.1',token(shared))
+            check('The worker reopens the exact previously shared accepted bytes',sha256(body).hexdigest()==shared[2])
+            deny('The worker cannot submit a modification to the retired stockroom','42501',edit)
+        check('A repeated cleanup leaves the archived evidence intact',purge()==dict(
+            removed=0,directories=0,content=0,preserved=swept['preserved'],deferred=0))
+        sql('SET CONSTRAINTS ALL IMMEDIATE')
+        db.rollback()
+    return {'checks':checks,'count':len(checks),'testDataRolledBack':True}
 
 
 if __name__=='__main__':
