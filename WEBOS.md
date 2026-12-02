@@ -12,6 +12,8 @@ The PostgreSQL Files codec generates each accepted stockroom from its scoped bus
 
 Sign in as a manager and save the stockroom from Inventory. In **Stock posting**, select the business, managed till and stock location. Both catalog and Files projects can receive a till's movements. The stockroom needs the till's mapped SKUs and the same units. A finalized signed sale, restocked return or void can then advance the stockroom revision automatically. The stock receipt identifies the corresponding accepted revision. If the destination is short, replenish it and check **Refresh stock receipts**. The earlier pending acceptance can retry. The same source event is applied once. Use **Save as** to inspect an old backup separately after signed stock movements have been received.
 
+Pending configured movements keep exhausted destination owners eligible to finish delivery. Stock acceptance and expiry lock the same account row. A producer receives a conflict when it tries to queue a new stock movement for a retired destination. Removing a never-used retired till also removes its unused stock mapping.
+
 ## Physical phone replay
 
 1. Choose Office → Inventory. Create two locations. Add a product with opening stock of 12 in the first location and attach a test image.
