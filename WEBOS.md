@@ -18,7 +18,7 @@ Stock balances depend on the project, restore scope, product, location, expiry a
 
 ## Physical phone replay
 
-1. Choose Office → Inventory. Create two locations. Add a product with opening stock of 12 in the first location and attach a test image.
+1. Choose Management → Assets & Inventory → Inventory. Create two locations. Add a product with opening stock of 12 in the first location and attach a test image.
 2. Open the product and move 5 units to the second location. Check 7 and 5 units respectively. Save as a .stockroom file, sign in afresh and open it through My files. Check both balances and the image.
 3. Move another 2 units to the second location. Save and reopen. Both locations should now show 5 and 7 respectively, totaling 12. Verify that an occupied Save as leaves the existing file and edit intact.
 4. In Anon add a location, save and reopen the temporary inventory. Check a fresh guest session has separate Files.
