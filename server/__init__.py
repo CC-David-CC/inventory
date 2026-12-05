@@ -151,6 +151,20 @@ CONSIGN_FIELDS = {
 }
 CONSIGN_WRITES = ('consign-offer', 'consign-accept', 'consign-dispatch', 'consign-receive', 'consign-count',
                   'consign-bind-ledger', 'consign-move', 'consign-return', 'consign-remit')
+MARKET_SOURCE = ('project', 'revision')
+MARKET_ORIGIN = ('business', *MARKET_SOURCE, 'stockroom', 'stockRevision')
+MARKET_FIELDS = {
+    'market-list': (),
+    'market-details': ('trade',),
+    'market-pdf': ('trade',),
+    'market-options': MARKET_ORIGIN,
+    'market-offer': ('trade', *MARKET_ORIGIN, 'terms'),
+    'market-buyer-options': ('trade', 'business', *MARKET_SOURCE),
+    'market-accept': ('trade', 'business', *MARKET_SOURCE, 'product', 'location', 'digest'),
+    'market-inspect': ('trade', 'accepted', 'rejected', 'measured', 'rejectedGrade', 'note'),
+    'market-draft': ('trade', *MARKET_SOURCE),
+}
+MARKET_WRITES = ('market-offer', 'market-accept', 'market-inspect', 'market-draft')
 
 
 def identifier(value):
@@ -521,6 +535,45 @@ def consign_value(request, field):
     raise Denied('Review the consignment form')
 
 
+def market_terms(value):
+    if not isinstance(value, dict):
+        raise Denied('Review the market terms')
+    exact(value, ('contract', 'document', 'pdf', 'location', 'product', 'buyer', 'clerk',
+                  'pack', 'packSize', 'packs', 'grade'))
+    if not isinstance(value['pdf'], str) or not re.fullmatch(r'[a-f0-9]{64}', value['pdf']):
+        raise Denied('Choose the original market agreement')
+    for field in ('buyer', 'clerk'):
+        if not isinstance(value[field], str) or not value[field].startswith('user:'):
+            raise Denied('Name the buyer and market clerk')
+        identifier(value[field][5:])
+    return Jsonb({**value, **{field: regional_text(value[field], 160)
+                              for field in ('contract', 'document', 'location', 'product')},
+                  'pack': regional_text(value['pack'], 32), 'grade': regional_text(value['grade'], 80),
+                  'packSize': production_quantity(value['packSize'], .001), 'packs':integer(value['packs'], 1, 1_000_000)})
+
+
+def market_value(request, field):
+    value = request[field]
+    if field in ('trade', 'business', 'project', 'stockroom'):
+        return UUID(identifier(value))
+    if field in ('revision', 'stockRevision'):
+        project_revision(identifier(request['project' if field=='revision' else 'stockroom']), value)
+        return value
+    if field == 'terms':
+        return market_terms(value)
+    if field == 'digest':
+        if isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value):
+            return value
+        raise Denied('Review the original market terms')
+    if field in ('accepted', 'rejected'):
+        return integer(value, 0, 1_000_000)
+    if field == 'measured':
+        return Jsonb(production_quantity(value, 0))
+    if field == 'rejectedGrade':
+        return None if value is None else regional_text(value, 80)
+    return regional_text(value, 500 if field=='note' else 160)
+
+
 def workflow_request(store, principal, request, fields, value, writes):
     operation = request['operation']
     exact(request,('resource','operation',*fields))
@@ -573,6 +626,11 @@ def dispatch(store, principal, request):
     if operation in CONSIGN_FIELDS:
         result = workflow_request(store, principal, request, CONSIGN_FIELDS[operation], consign_value, CONSIGN_WRITES)
         if operation in ('consign-dispatch', 'consign-return', 'consign-move', 'consign-remit'):
+            notify(store, principal)
+        return result
+    if operation in MARKET_FIELDS:
+        result = workflow_request(store, principal, request, MARKET_FIELDS[operation], market_value, MARKET_WRITES)
+        if operation in ('market-inspect', 'market-draft'):
             notify(store, principal)
         return result
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:

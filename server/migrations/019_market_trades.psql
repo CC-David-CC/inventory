@@ -1,0 +1,515 @@
+BEGIN;
+
+CREATE TABLE webos_inventory.market_trade (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_teams.business,
+    producer text NOT NULL REFERENCES webos_identity.subject,
+    buyer text NOT NULL REFERENCES webos_identity.subject,
+    clerk text NOT NULL REFERENCES webos_identity.subject,
+    agreement bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    contract text NOT NULL,
+    document text NOT NULL,
+    pdf text NOT NULL REFERENCES webos_files.content,
+    filename text NOT NULL,
+    title text NOT NULL,
+    source uuid NOT NULL,
+    source_basis bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    source_product text NOT NULL,
+    source_location text NOT NULL,
+    sku text NOT NULL,
+    product_name text NOT NULL,
+    unit text NOT NULL,
+    expiry boolean NOT NULL,
+    pack text NOT NULL,
+    pack_size bigint NOT NULL CHECK(pack_size>0),
+    offered_packs integer NOT NULL CHECK(offered_packs BETWEEN 1 AND 1000000),
+    grade text NOT NULL,
+    currency text NOT NULL,
+    price bigint NOT NULL CHECK(price>0),
+    digest text NOT NULL,
+    offered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    terms jsonb NOT NULL,
+    FOREIGN KEY(producer,source) REFERENCES webos_files.item,
+    CHECK(producer<>buyer AND producer<>clerk AND buyer<>clerk)
+);
+CREATE INDEX market_trade_producer ON webos_inventory.market_trade(producer,offered_at DESC);
+CREATE INDEX market_trade_buyer ON webos_inventory.market_trade(buyer,offered_at DESC);
+CREATE INDEX market_trade_clerk ON webos_inventory.market_trade(clerk,offered_at DESC);
+
+CREATE TABLE webos_inventory.market_acceptance (
+    trade uuid PRIMARY KEY REFERENCES webos_inventory.market_trade,
+    business uuid NOT NULL REFERENCES webos_teams.business,
+    buyer_name text NOT NULL,
+    book uuid NOT NULL,
+    basis bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    product text NOT NULL,
+    location text NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_inventory.market_receipt (
+    trade uuid PRIMARY KEY REFERENCES webos_inventory.market_acceptance,
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    accepted integer NOT NULL CHECK(accepted>=0),
+    rejected integer NOT NULL CHECK(rejected>=0),
+    measured bigint NOT NULL CHECK(measured>=0),
+    rejected_grade text,
+    note text NOT NULL,
+    lots jsonb NOT NULL,
+    producer_stock bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    buyer_stock bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    producer_offer uuid UNIQUE NOT NULL REFERENCES webos_exchange.offer,
+    buyer_offer uuid UNIQUE NOT NULL REFERENCES webos_exchange.offer,
+    original bigint UNIQUE NOT NULL REFERENCES webos_exchange.file_revision,
+    signed_at timestamptz NOT NULL,
+    CHECK ((accepted=0)=(producer_stock IS NULL) AND (accepted=0)=(buyer_stock IS NULL)),
+    CHECK ((rejected=0)=(rejected_grade IS NULL))
+);
+CREATE TABLE webos_inventory.market_invoice (
+    trade uuid PRIMARY KEY REFERENCES webos_inventory.market_receipt,
+    producer text NOT NULL REFERENCES webos_identity.subject,
+    book uuid NOT NULL,
+    invoice text NOT NULL,
+    number text NOT NULL,
+    client text NOT NULL,
+    draft bigint UNIQUE NOT NULL REFERENCES webos_exchange.file_revision,
+    issued bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    voided bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    UNIQUE(producer,book,invoice)
+);
+ALTER TABLE webos_inventory.market_trade ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.market_acceptance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.market_receipt ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.market_invoice ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_inventory.market_actor(op text) RETURNS text LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(op);
+BEGIN
+    IF NOT EXISTS(SELECT FROM unnest(ARRAY['inventory','contracts','records','invoicing']) app
+        WHERE webos_files.app_available_to(app,who)) THEN
+        RAISE EXCEPTION 'Sign in for market trades' USING ERRCODE='42501'; END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_inventory.market_clerk(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.allowed(team,team,who,'review') AND webos_files.app_available_to('inventory',who)
+        AND webos_files.app_available_to('records',who)
+$$;
+
+CREATE FUNCTION webos_inventory.market_buyer(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_inventory.wholesale_customer(team,who)
+        AND webos_files.app_available_to('contracts',who) AND webos_files.app_available_to('inventory',who)
+        AND webos_files.app_available_to('records',who)
+$$;
+
+CREATE FUNCTION webos_inventory.market_role(t webos_inventory.market_trade,who text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE
+      WHEN who=t.producer AND webos_inventory.replenish_buyer(t.business,who) THEN 'producer'
+      WHEN who=t.buyer AND webos_inventory.market_buyer(t.business,who)
+        AND NOT EXISTS(SELECT FROM webos_inventory.market_acceptance a WHERE a.trade=t.id
+            AND NOT webos_inventory.replenish_buyer(a.business,who)) THEN 'buyer'
+      WHEN who=t.clerk AND webos_inventory.market_clerk(t.business,who) THEN 'clerk'
+    END
+$$;
+
+CREATE FUNCTION webos_inventory.market_access(wanted uuid,who text,required text DEFAULT NULL)
+RETURNS webos_inventory.market_trade LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE t webos_inventory.market_trade; duty text;
+BEGIN
+    SELECT * INTO t FROM webos_inventory.market_trade WHERE id=wanted;
+    duty:=webos_inventory.market_role(t,who);
+    IF duty IS NULL OR (required IS NOT NULL AND duty<>required) THEN
+        RAISE EXCEPTION 'This market trade is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN t;
+END $$;
+
+CREATE FUNCTION webos_inventory.market_reference(wanted uuid) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$ SELECT 'Market trade '||wanted::text $$;
+
+CREATE FUNCTION webos_inventory.market_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.market_actor('read');
+BEGIN
+    RETURN jsonb_build_object('businesses',webos_inventory.regional_businesses(who),'trades',
+        (SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.offered_at DESC,c.id),'[]') FROM (
+         SELECT t.id,t.title,t.sku,t.offered_at FROM webos_inventory.market_trade t
+         WHERE webos_inventory.market_role(t,who) IS NOT NULL ORDER BY t.offered_at DESC,t.id LIMIT 100) c));
+END $$;
+
+CREATE FUNCTION webos_inventory.market_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.market_actor('read'); t webos_inventory.market_trade; duty text;
+    a webos_inventory.market_acceptance; r webos_inventory.market_receipt; b webos_inventory.market_invoice;
+BEGIN
+    t:=webos_inventory.market_access(wanted,who);
+    duty:=webos_inventory.market_role(t,who);
+    SELECT * INTO a FROM webos_inventory.market_acceptance WHERE trade=wanted;
+    SELECT * INTO r FROM webos_inventory.market_receipt WHERE trade=wanted;
+    SELECT * INTO b FROM webos_inventory.market_invoice WHERE trade=wanted;
+    RETURN jsonb_build_object('id',t.id,'title',t.title,'role',duty,'reference',webos_inventory.market_reference(t.id),
+       'sellerBusiness',t.business,'producer',webos_business.wallet_name('party:'||t.business),
+       'buyerName',a.buyer_name,'buyer',webos_business.wallet_name(t.buyer),'clerk',webos_business.wallet_name(t.clerk),
+       'agreement',(SELECT token FROM webos_exchange.revision_info WHERE revision=t.agreement),
+       'stockBasis',(SELECT token FROM webos_exchange.revision_info WHERE revision=t.source_basis),
+       'pdf',t.pdf,'digest',t.digest,'sku',t.sku,'product',t.product_name,'unit',t.unit,'pack',t.pack,
+       'packSize',t.pack_size/1000.0,'offeredPacks',t.offered_packs,'grade',t.grade,'currency',t.currency,'price',t.price,
+       'offeredAt',t.offered_at,'acceptedAt',a.signed_at,'buyerBasis',(SELECT token FROM webos_exchange.revision_info WHERE revision=a.basis),
+       'receipt',CASE WHEN r.trade IS NOT NULL THEN jsonb_build_object('accepted',r.accepted,'rejected',r.rejected,
+          'missing',t.offered_packs-r.accepted-r.rejected,'measured',r.measured/1000.0,'rejectedGrade',r.rejected_grade,
+          'note',r.note,'lots',r.lots,'total',r.accepted*t.price,'signedAt',r.signed_at,
+          'original',(SELECT token FROM webos_exchange.revision_info WHERE revision=r.original),
+          'producerStock',(SELECT token FROM webos_exchange.revision_info WHERE revision=r.producer_stock),
+          'buyerStock',(SELECT token FROM webos_exchange.revision_info WHERE revision=r.buyer_stock),
+          'delivery',CASE duty WHEN 'producer' THEN r.producer_offer WHEN 'buyer' THEN r.buyer_offer END) END,
+       'invoice',CASE WHEN b.trade IS NOT NULL AND (b.issued IS NOT NULL OR duty='producer') THEN jsonb_build_object(
+          'number',b.number,'draft',(SELECT token FROM webos_exchange.revision_info WHERE revision=b.draft),
+          'issued',(SELECT token FROM webos_exchange.revision_info WHERE revision=b.issued),
+          'voided',(SELECT token FROM webos_exchange.revision_info WHERE revision=b.voided)) END);
+END $$;
+
+CREATE FUNCTION webos_inventory.market_options(team uuid,project_id uuid,expected text,stock_id uuid,stock_revision text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.market_actor('read'); f webos_files.current_app_project; stock webos_files.current_app_project;
+BEGIN
+    IF NOT webos_inventory.replenish_buyer(team,who) THEN RAISE EXCEPTION 'Choose your producing business' USING ERRCODE='42501'; END IF;
+    f:=webos_inventory.wholesale_source(who,team,project_id,expected,'contracts/1-json-1');
+    stock:=webos_inventory.wholesale_source(who,team,stock_id,stock_revision,'inventory/1-json-1');
+    RETURN jsonb_build_object(
+        'contracts',(SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.title,c.name),'[]') FROM webos_inventory.regional_contracts(f) c),
+        'stock',(SELECT coalesce(jsonb_agg(to_jsonb(s) ORDER BY s.location_name,s.name),'[]') FROM webos_inventory.regional_stock(stock) s WHERE s.held>0),
+        'buyers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+            FROM webos_identity.account a WHERE a.subject<>who AND webos_inventory.market_buyer(team,a.subject)),
+        'clerks',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+            FROM webos_identity.account a WHERE a.subject<>who AND NOT a.disabled AND webos_inventory.market_clerk(team,a.subject)));
+END $$;
+
+CREATE FUNCTION webos_inventory.market_pdf(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE t webos_inventory.market_trade;
+BEGIN
+    t:=webos_inventory.market_access(wanted,webos_inventory.market_actor('read'));
+    RETURN (SELECT jsonb_build_object('name',t.filename,'sha256',t.pdf,'data',encode(c.bytes,'base64'))
+        FROM webos_files.content c WHERE c.digest=t.pdf);
+END $$;
+
+CREATE FUNCTION webos_inventory.market_offer(wanted uuid,team uuid,project_id uuid,expected text,stock_id uuid,
+    stock_revision text,terms_value jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.market_actor('replace'); buyer_id text:=terms_value->>'buyer'; clerk_id text:=terms_value->>'clerk';
+    f webos_files.current_app_project; stock webos_files.current_app_project; prior webos_inventory.market_trade;
+    agreement_row record; selection record; size bigint; packs integer:=(terms_value->>'packs')::integer;
+    request jsonb:=jsonb_build_array(team,project_id,expected,stock_id,stock_revision,terms_value); origin bigint; basis bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_inventory.replenish_buyer(team,who) OR NOT webos_files.app_available_to('records',who)
+        OR NOT webos_files.app_available_to('invoicing',who) THEN
+        RAISE EXCEPTION 'The producer must be able to manage the stock, agreement and invoice' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_inventory.market_trade WHERE id=wanted;
+    IF FOUND THEN
+        IF prior.producer<>who OR prior.terms IS DISTINCT FROM request THEN
+            RAISE EXCEPTION 'This trade reference has different terms' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.market_details(wanted);
+    END IF;
+    IF buyer_id IN (who,clerk_id) OR clerk_id=who OR NOT webos_inventory.market_clerk(team,clerk_id)
+        OR NOT webos_inventory.market_buyer(team,buyer_id) THEN
+        RAISE EXCEPTION 'Name an independent market clerk and the addressed buyer' USING ERRCODE='42501'; END IF;
+    f:=webos_inventory.wholesale_source(who,team,project_id,expected,'contracts/1-json-1');
+    stock:=webos_inventory.wholesale_source(who,team,stock_id,stock_revision,'inventory/1-json-1');
+    SELECT * INTO agreement_row FROM webos_inventory.regional_contracts(f) r
+        WHERE (r.contract,r.document,r.digest)=(terms_value->>'contract',terms_value->>'document',terms_value->>'pdf');
+    IF NOT FOUND OR agreement_row.amount::numeric*packs>9007199254740991 THEN
+        RAISE EXCEPTION 'Choose the signed agreement PDF and a supported price per pack' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO selection FROM webos_inventory.regional_stock(stock) s
+        WHERE (s.product,s.location)=(terms_value->>'product',terms_value->>'location');
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the original stock item and location' USING ERRCODE='WF409'; END IF;
+    size:=webos_inventory.units(terms_value->'packSize',selection.unit='each');
+    IF size<=0 OR size::numeric*packs>selection.held*1000 OR size::numeric*packs>9007199254740991
+        OR (webos_inventory.read_native(stock.subject,stock.id,stock.ordinal)#>>'{backup,data,settings,currency}') IS DISTINCT FROM agreement_row.currency THEN
+        RAISE EXCEPTION 'Keep the original stock unit and currency and offer packs the stockroom can fill' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_teams.bind_app_project(team,f.id,expected,'contracts/1-json-1');
+    PERFORM webos_teams.bind_app_project(team,stock.id,stock_revision,'inventory/1-json-1');
+    origin:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    basis:=webos_exchange.reference(stock.subject,stock.id,stock.ordinal);
+    INSERT INTO webos_inventory.market_trade(id,business,producer,buyer,clerk,agreement,contract,document,pdf,filename,title,
+        source,source_basis,source_product,source_location,sku,product_name,unit,expiry,pack,pack_size,offered_packs,grade,
+        currency,price,digest,terms)
+    VALUES(wanted,team,who,buyer_id,clerk_id,origin,agreement_row.contract,agreement_row.document,agreement_row.digest,
+        agreement_row.name,agreement_row.title,stock.id,basis,selection.product,selection.location,selection.sku,selection.name,
+        selection.unit,selection.expiry,terms_value->>'pack',size,packs,terms_value->>'grade',agreement_row.currency,agreement_row.amount,
+        encode(sha256(convert_to(jsonb_build_array(wanted,origin,basis,request)::text,'UTF8')),'hex'),request);
+    RETURN webos_inventory.market_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.market_targets(t webos_inventory.market_trade,f webos_files.current_app_project)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(to_jsonb(s) ORDER BY s.location_name,s.name),'[]')
+    FROM webos_inventory.regional_stock(f) s WHERE (s.sku,s.unit,s.expiry)=(t.sku,t.unit,t.expiry)
+      AND (webos_inventory.read_native(f.subject,f.id,f.ordinal)#>>'{backup,data,settings,currency}')=t.currency
+$$;
+
+CREATE FUNCTION webos_inventory.market_buyer_options(wanted uuid,team uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.market_actor('read'); t webos_inventory.market_trade;
+BEGIN
+    t:=webos_inventory.market_access(wanted,who,'buyer');
+    IF t.business=team OR NOT webos_inventory.replenish_buyer(team,who) THEN
+        RAISE EXCEPTION 'Select a stockroom of the independent buying business' USING ERRCODE='42501'; END IF;
+    RETURN webos_inventory.market_targets(t,webos_inventory.wholesale_source(who,team,project_id,expected,'inventory/1-json-1'));
+END $$;
+
+CREATE FUNCTION webos_inventory.market_accept(wanted uuid,team uuid,project_id uuid,expected text,product_id text,location_id text,
+    proof text) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.market_actor('replace'); t webos_inventory.market_trade; a webos_inventory.market_acceptance;
+    f webos_files.current_app_project;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    t:=webos_inventory.market_access(wanted,who,'buyer');
+    IF t.business=team OR NOT webos_inventory.replenish_buyer(team,who) THEN
+        RAISE EXCEPTION 'Sign for an independent buying business you manage' USING ERRCODE='42501'; END IF;
+    IF proof IS DISTINCT FROM t.digest THEN RAISE EXCEPTION 'Review the exact offered grade, pack and price' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO a FROM webos_inventory.market_acceptance WHERE trade=wanted;
+    IF FOUND THEN
+        IF (a.business,a.book,a.product,a.location,(SELECT token FROM webos_exchange.revision_info WHERE revision=a.basis))
+            IS DISTINCT FROM (team,project_id,product_id,location_id,expected) THEN
+            RAISE EXCEPTION 'The buyer already signed an original receiving stockroom' USING ERRCODE='WF409'; END IF;
+    ELSE
+        f:=webos_inventory.wholesale_source(who,team,project_id,expected,'inventory/1-json-1');
+        IF NOT EXISTS(SELECT FROM jsonb_array_elements(webos_inventory.market_targets(t,f)) s
+            WHERE (s->>'product',s->>'location')=(product_id,location_id)) THEN
+            RAISE EXCEPTION 'Keep the same SKU, base unit, expiry tracking and currency at the receiving location' USING ERRCODE='WF409'; END IF;
+        PERFORM webos_teams.bind_app_project(team,f.id,expected,'inventory/1-json-1');
+        INSERT INTO webos_inventory.market_acceptance(trade,business,buyer_name,book,basis,product,location)
+            VALUES(wanted,team,webos_business.wallet_name('party:'||team),f.id,webos_exchange.reference(f.subject,f.id,f.ordinal),
+                   product_id,location_id);
+    END IF;
+    RETURN webos_inventory.market_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.market_move(t webos_inventory.market_trade,a webos_inventory.market_acceptance,actor text,
+    amount numeric,packs integer,receiving boolean,lots jsonb,stamp timestamptz) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE f webos_files.current_app_project; doc jsonb; product record; revised jsonb; loc jsonb; moved jsonb:=lots;
+    product_key text:=CASE WHEN receiving THEN a.product ELSE t.source_product END;
+    location_key text:=CASE WHEN receiving THEN a.location ELSE t.source_location END;
+    phase text:=CASE WHEN receiving THEN 'receipt' ELSE 'issue' END; delta numeric:=CASE WHEN receiving THEN amount ELSE -amount END;
+    at_ms bigint:=floor(extract(epoch FROM stamp)*1000)::bigint; zone text; exact_cost numeric:=packs*t.price/100.0;
+BEGIN
+    f:=CASE WHEN receiving THEN webos_inventory.wholesale_source(t.buyer,a.business,a.book,NULL,'inventory/1-json-1')
+        ELSE webos_inventory.wholesale_source(t.producer,t.business,t.source,NULL,'inventory/1-json-1') END;
+    doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+    SELECT p.value,p.n INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY p(value,n)
+        WHERE p.value->>'id'=product_key AND p.value->'archived' IS DISTINCT FROM 'true' AND p.value->>'kit' IS DISTINCT FROM 'sell';
+    SELECT l INTO loc FROM jsonb_array_elements(doc#>'{backup,data,locations}') l WHERE l->>'id'=location_key;
+    IF product.value IS NULL OR loc IS NULL OR (product.value->>'sku',product.value->>'unit',
+        coalesce((product.value->>'trackExpiry')::boolean,false),doc#>>'{backup,data,settings,currency}')
+        IS DISTINCT FROM (t.sku,t.unit,t.expiry,t.currency) THEN
+        RAISE EXCEPTION 'Keep the accepted SKU, base unit, location, expiry tracking and currency' USING ERRCODE='WF409'; END IF;
+    IF NOT receiving AND coalesce((product.value->'stock'->>location_key)::numeric,0)<amount THEN
+        RAISE EXCEPTION 'The original stockroom no longer holds the measured quantity' USING ERRCODE='WF409'; END IF;
+    IF t.expiry AND NOT receiving THEN
+        moved:=webos_inventory.branch_transfer_take_lots(product.value,location_key,amount);
+        IF (SELECT sum((l->>'qty')::numeric) FROM jsonb_array_elements(moved) l) IS DISTINCT FROM amount THEN
+            RAISE EXCEPTION 'The original dated lots no longer cover the measured quantity' USING ERRCODE='WF409'; END IF;
+    END IF;
+    revised:=webos_inventory.apply_movement(product.value,location_key,delta,at_ms);
+    IF receiving THEN
+        IF t.expiry THEN revised:=jsonb_set(revised,ARRAY['lots',location_key],
+            webos_inventory.branch_transfer_put_lots(product.value,moved,location_key)); END IF;
+        IF (revised->>'quantity')::numeric>0 THEN
+            revised:=jsonb_set(revised,'{cost}',to_jsonb(round((coalesce((product.value->>'cost')::numeric,0)
+                         *(product.value->>'quantity')::numeric+exact_cost)/(revised->>'quantity')::numeric,2)));
+        END IF;
+    END IF;
+    zone:=coalesce(nullif(loc->>'timeZone',''),'UTC');
+    doc:=jsonb_set(doc,ARRAY['backup','data','products',(product.n-1)::text],revised);
+    doc:=jsonb_set(doc,'{backup,data,activity}',jsonb_build_array(jsonb_build_object(
+        'id','market-'||phase||'-'||t.id,'kind','market-trade','at',at_ms,'productId',product_key,'name',t.product_name,
+        'quantity',revised->'quantity','unit',t.unit,'delta',delta,'locationId',location_key,'locationName',loc->>'name',
+        'timeZone',zone,'localDate',(stamp AT TIME ZONE zone)::date,'marketTrade',t.id,'marketPhase',phase,'marketGrade',t.grade,
+        'note',webos_inventory.market_reference(t.id)||' · '||t.grade||' · '||packs||' '||t.pack))
+        ||(doc#>'{backup,data,activity}'));
+    RETURN jsonb_build_object('revision',webos_inventory.production_stock_edition(f,doc,actor,stamp),'lots',moved);
+END $$;
+
+CREATE FUNCTION webos_inventory.market_csv(t webos_inventory.market_trade,a webos_inventory.market_acceptance,
+    accepted integer,rejected integer,measured bigint,rejected_grade text,observation text,stamp timestamptz,lots jsonb,
+    sent bigint,received bigint) RETURNS bytea LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT convert_to('Field,Value'||E'\r\n'||string_agg(webos_inventory.replenish_csv_cell(label)||','||
+        webos_inventory.replenish_csv_cell(coalesce(value,'')),E'\r\n' ORDER BY n)||E'\r\n','UTF8')
+    FROM (VALUES (1,'Trade reference',webos_inventory.market_reference(t.id)),(2,'Agreement digest',t.digest),
+        (3,'Original agreement PDF SHA-256',t.pdf),(4,'Producer',webos_business.wallet_name('party:'||t.business)),
+        (5,'Buyer',a.buyer_name),(6,'SKU',t.sku),(7,'Product',t.product_name),(8,'Accepted grade',CASE WHEN accepted>0 THEN t.grade END),
+        (9,'Pack unit',t.pack),(10,'Offered packs',t.offered_packs::text),(11,'Accepted packs',accepted::text),
+        (12,'Rejected packs',rejected::text),(13,'Rejected grade',rejected_grade),
+        (14,'Missing packs',(t.offered_packs-accepted-rejected)::text),(15,'Base unit',t.unit),
+        (16,'Base units per pack',trim_scale(t.pack_size/1000.0)::text),(17,'Accepted measured base units',trim_scale(measured/1000.0)::text),
+        (18,'Unit price per pack',round(t.price/100.0,2)::text),(19,'Currency',t.currency),
+        (20,'Invoice total',round(accepted*t.price/100.0,2)::text),(21,'Observed condition',observation),
+        (22,'Accepted dated lots',lots::text),(23,'Clerk',webos_business.wallet_name(t.clerk)),
+        (24,'Signed (UTC)',to_char(stamp AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')),
+        (25,'Producer stock revision',(SELECT token FROM webos_exchange.revision_info WHERE revision=sent)),
+        (26,'Buyer stock revision',(SELECT token FROM webos_exchange.revision_info WHERE revision=received))) r(n,label,value)
+$$;
+
+CREATE FUNCTION webos_inventory.market_inspect(wanted uuid,accepted_value integer,rejected_value integer,measured_value jsonb,
+    rejected_grade_value text,observation text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.market_actor('replace'); t webos_inventory.market_trade; a webos_inventory.market_acceptance;
+    prior webos_inventory.market_receipt; stamp timestamptz:=clock_timestamp(); measured_milli bigint;
+    sent bigint; received bigint; lots jsonb:='[]'; shifted jsonb; original record;
+    producer_delivery jsonb; buyer_delivery jsonb; name text; edition text; body bytea;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    t:=webos_inventory.market_access(wanted,who,'clerk');
+    measured_milli:=webos_inventory.units(measured_value,t.unit='each');
+    IF accepted_value+rejected_value>t.offered_packs OR measured_milli::numeric<>accepted_value*t.pack_size::numeric
+        OR (rejected_value=0) IS DISTINCT FROM (rejected_grade_value IS NULL) THEN
+        RAISE EXCEPTION 'Accepted weight must match the signed conversion and the pack counts must fit the offer' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO prior FROM webos_inventory.market_receipt WHERE trade=wanted;
+    IF FOUND THEN
+        IF (prior.actor,prior.accepted,prior.rejected,prior.measured,prior.rejected_grade,prior.note)
+            IS DISTINCT FROM (who,accepted_value,rejected_value,measured_milli,rejected_grade_value,observation) THEN
+            RAISE EXCEPTION 'This trade already has a different signed inspection' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.market_details(wanted);
+    END IF;
+    SELECT * INTO a FROM webos_inventory.market_acceptance WHERE trade=wanted;
+    IF a.trade IS NULL THEN RAISE EXCEPTION 'Both parties must agree before receiving the goods' USING ERRCODE='WF409'; END IF;
+    IF NOT webos_inventory.replenish_buyer(t.business,t.producer) OR NOT webos_inventory.replenish_buyer(a.business,t.buyer)
+       OR NOT webos_inventory.market_buyer(t.business,t.buyer) THEN
+        RAISE EXCEPTION 'Both trading accounts must still represent their original stockrooms' USING ERRCODE='42501'; END IF;
+    PERFORM webos_records.exchange_actor();
+    IF accepted_value>0 THEN
+        shifted:=webos_inventory.market_move(t,a,who,measured_milli/1000.0,accepted_value,false,'[]',stamp);
+        sent:=(shifted->>'revision')::bigint;
+        lots:=shifted->'lots';
+        shifted:=webos_inventory.market_move(t,a,who,measured_milli/1000.0,accepted_value,true,lots,stamp);
+        received:=(shifted->>'revision')::bigint;
+    END IF;
+    name:='Market receipt '||wanted::text||'.csv';
+    body:=webos_inventory.market_csv(t,a,accepted_value,rejected_value,measured_milli,rejected_grade_value,observation,stamp,lots,sent,received);
+    SELECT * INTO STRICT original FROM webos_files.accept_file(ARRAY[name],NULL,body,encode(sha256(body),'hex'),NULL);
+    edition:=original.id::text||'.'||original.ordinal;
+    producer_delivery:=webos_exchange.issue('records',gen_random_uuid(),t.producer,webos_inventory.market_reference(t.id),
+        ARRAY[name],edition,jsonb_build_array(jsonb_build_object('path',jsonb_build_array(name),'revision',edition)));
+    buyer_delivery:=webos_exchange.issue('records',gen_random_uuid(),t.buyer,webos_inventory.market_reference(t.id),
+        ARRAY[name],edition,jsonb_build_array(jsonb_build_object('path',jsonb_build_array(name),'revision',edition)));
+    INSERT INTO webos_inventory.market_receipt VALUES(wanted,who,accepted_value,rejected_value,measured_milli,rejected_grade_value,
+        observation,lots,sent,received,(producer_delivery->>'id')::uuid,(buyer_delivery->>'id')::uuid,
+        webos_exchange.reference(who,original.id,original.ordinal),stamp);
+    RETURN webos_inventory.market_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.market_invoice_line(t webos_inventory.market_trade,r webos_inventory.market_receipt) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('id','market-line-'||t.id,'name',t.product_name||' · '||t.grade,'unit',t.pack,
+        'qty',r.accepted,'rate',t.price/100.0)
+$$;
+
+CREATE FUNCTION webos_inventory.market_draft(wanted uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.market_actor('replace'); t webos_inventory.market_trade; a webos_inventory.market_acceptance;
+    r webos_inventory.market_receipt; b webos_inventory.market_invoice; f webos_files.current_app_project; saved record;
+    doc jsonb; bill jsonb; client jsonb; path text[]; day date:=(clock_timestamp() AT TIME ZONE 'UTC')::date;
+    invoice_id text:='market-'||wanted; invoice_number text:='MKT-'||upper(replace(wanted::text,'-',''));
+    client_id text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    t:=webos_inventory.market_access(wanted,who,'producer');
+    SELECT * INTO r FROM webos_inventory.market_receipt WHERE trade=wanted;
+    IF r.trade IS NULL OR r.accepted=0 THEN RAISE EXCEPTION 'Only the accepted packs can be invoiced' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO b FROM webos_inventory.market_invoice WHERE trade=wanted;
+    IF FOUND THEN
+        IF b.book<>project_id THEN RAISE EXCEPTION 'The invoice already belongs to its original book' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.market_details(wanted);
+    END IF;
+    SELECT * INTO a FROM webos_inventory.market_acceptance WHERE trade=wanted;
+    f:=webos_inventory.wholesale_source(who,t.business,project_id,expected,'invoicing/1-json-1');
+    PERFORM webos_teams.bind_app_project(t.business,f.id,expected,'invoicing/1-json-1');
+    doc:=webos_invoice.read_native(f.subject,f.id,f.ordinal);
+    IF EXISTS(SELECT FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=invoice_id
+        OR d.body->>'number'=invoice_number OR d.body->>'reference'=webos_inventory.market_reference(wanted)) THEN
+        RAISE EXCEPTION 'The book already contains an invoice for this trade reference' USING ERRCODE='WF409'; END IF;
+    client_id:='market-client-'||a.business;
+    SELECT c INTO client FROM jsonb_array_elements(doc#>'{backup,clients}') c WHERE c->>'id'=client_id;
+    IF client IS NULL THEN
+        doc:=jsonb_set(doc,'{backup,clients}',(doc#>'{backup,clients}')||
+            jsonb_build_array(jsonb_build_object('id',client_id,'name',a.buyer_name)));
+    ELSIF client->>'deletedAt' IS NOT NULL OR client->>'name' IS DISTINCT FROM a.buyer_name THEN
+        RAISE EXCEPTION 'Restore the original buying contact before drafting this invoice' USING ERRCODE='WF409';
+    END IF;
+    bill:=jsonb_build_object('id',invoice_id,'kind','invoice','status','draft','number',invoice_number,
+        'clientId',client_id,'currency',t.currency,'issueDate',day,'dueDate',day+30,
+        'reference',webos_inventory.market_reference(wanted),'notes',r.accepted||' '||t.pack||' · '||
+            trim_scale(r.measured/1000.0)||' '||t.unit||' · '||t.grade||' · Market receipt '||
+            (SELECT token FROM webos_exchange.revision_info WHERE revision=r.original),
+        'items',jsonb_build_array(webos_inventory.market_invoice_line(t,r)),'payments','[]'::jsonb,
+        'taxes','[]'::jsonb,'taxInclusive',false,'discountType','none','discountValue',0);
+    IF (SELECT total FROM webos_invoice.amounts(bill)) IS DISTINCT FROM r.accepted*t.price THEN
+        RAISE EXCEPTION 'The draft must equal the accepted packs at the signed price' USING ERRCODE='WF409'; END IF;
+    path:=ARRAY['backup','docs',extract(year FROM day)::integer::text];
+    doc:=jsonb_set(doc,path,coalesce(doc#>path,'[]')||jsonb_build_array(bill));
+    SELECT * INTO STRICT saved FROM webos_invoice.save_project(f.id,f.title,expected,convert_to(doc::text,'UTF8'));
+    INSERT INTO webos_inventory.market_invoice(trade,producer,book,invoice,number,client,draft)
+        VALUES(wanted,who,f.id,invoice_id,invoice_number,client_id,webos_exchange.reference(who,f.id,split_part(saved.revision,'.',2)::bigint));
+    RETURN webos_inventory.market_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.market_keep_invoice() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE b webos_inventory.market_invoice; t webos_inventory.market_trade; r webos_inventory.market_receipt;
+    doc jsonb; bill jsonb; item jsonb; expected jsonb; buyer_name text; state text; rev bigint;
+BEGIN
+    FOR b IN SELECT * FROM webos_inventory.market_invoice x WHERE (x.producer,x.book)=(NEW.subject,NEW.id) LOOP
+        IF doc IS NULL THEN doc:=webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal); END IF;
+        SELECT * INTO STRICT t FROM webos_inventory.market_trade WHERE id=b.trade;
+        SELECT * INTO STRICT r FROM webos_inventory.market_receipt WHERE trade=b.trade;
+        SELECT a.buyer_name INTO STRICT buyer_name FROM webos_inventory.market_acceptance a WHERE a.trade=b.trade;
+        SELECT d.body INTO bill FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=b.invoice;
+        state:=bill->>'status';
+        item:=bill#>'{items,0}';
+        expected:=webos_inventory.market_invoice_line(t,r);
+        IF bill IS NULL OR bill->>'deletedAt' IS NOT NULL OR state NOT IN ('draft','sent','void')
+            OR b.issued IS NOT NULL AND state='draft' OR b.voided IS NOT NULL AND state<>'void'
+            OR (bill->>'kind',bill->>'number',bill->>'clientId',bill->>'currency',bill->>'reference')
+                IS DISTINCT FROM ('invoice',b.number,b.client,t.currency,webos_inventory.market_reference(t.id))
+            OR NOT EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,clients}') c
+                  WHERE (c->>'id',c->>'name')=(b.client,buyer_name) AND c->>'deletedAt' IS NULL)
+            OR jsonb_array_length(bill->'items')<>1
+            OR (item->>'id',item->>'name',item->>'unit',(item->>'qty')::numeric,(item->>'rate')::numeric)
+                IS DISTINCT FROM (expected->>'id',expected->>'name',expected->>'unit',(expected->>'qty')::numeric,(expected->>'rate')::numeric)
+            OR (SELECT total FROM webos_invoice.amounts(bill)) IS DISTINCT FROM r.accepted*t.price
+            OR EXISTS(SELECT FROM webos_invoice.documents(doc) d WHERE d.body->>'id'<>b.invoice
+                AND (d.body->>'number'=b.number OR d.body->>'reference'=webos_inventory.market_reference(t.id)))
+        THEN RAISE EXCEPTION 'Keep the accepted grade, pack, buyer and amount on the market invoice' USING ERRCODE='WF409'; END IF;
+        IF (state='sent' AND b.issued IS NULL) OR (state='void' AND b.voided IS NULL) THEN
+            rev:=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal);
+            UPDATE webos_inventory.market_invoice SET issued=CASE WHEN state='sent' THEN rev ELSE issued END,
+                voided=CASE WHEN state='void' THEN rev ELSE voided END WHERE trade=b.trade;
+        END IF;
+    END LOOP;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER zz_market_keep_invoice AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='invoicing/1-json-1') EXECUTE FUNCTION webos_inventory.market_keep_invoice();
+
+REVOKE ALL ON webos_inventory.market_trade,webos_inventory.market_acceptance,webos_inventory.market_receipt,
+    webos_inventory.market_invoice FROM PUBLIC;
+
+DO $$
+DECLARE entry regprocedure;
+BEGIN
+    FOR entry IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='webos_inventory' AND starts_with(p.proname,'market_') LOOP
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC',entry);
+    END LOOP;
+END $$;
+
+GRANT EXECUTE ON FUNCTION webos_inventory.market_list(),webos_inventory.market_details(uuid),webos_inventory.market_pdf(uuid),
+    webos_inventory.market_options(uuid,uuid,text,uuid,text),webos_inventory.market_offer(uuid,uuid,uuid,text,uuid,text,jsonb),
+    webos_inventory.market_buyer_options(uuid,uuid,uuid,text),webos_inventory.market_accept(uuid,uuid,uuid,text,text,text,text),
+    webos_inventory.market_inspect(uuid,integer,integer,jsonb,text,text),webos_inventory.market_draft(uuid,uuid,text) TO :"files_role";
+
+COMMIT;
