@@ -384,8 +384,8 @@ BEGIN
     IF f.id IS NULL OR EXISTS(SELECT FROM webos_teams.working_copy c WHERE (c.worker,c.item)=(who,help_book)) THEN
         RAISE EXCEPTION 'Save and choose your own original Help Desk ticket' USING ERRCODE='WF409'; END IF;
     wanted_title:='Return for recall '||s.id;
-    SELECT a->>0 INTO ticket_key FROM jsonb_array_elements(webos_helpdesk.read_native(who,f.id,f.ordinal)->'records') a
-        WHERE a->>0 ~ '^hd:[A-Za-z0-9_-]+:t:[0-9]+$' AND a#>>'{1,value,subject}'=wanted_title;
+    SELECT min(a->>0) INTO ticket_key FROM jsonb_array_elements(webos_helpdesk.read_native(who,f.id,f.ordinal)->'records') a
+        WHERE a->>0 ~ '^hd:[A-Za-z0-9_-]+:t:[0-9]+$' AND a#>>'{1,value,subject}'=wanted_title HAVING count(*)=1;
     IF NOT FOUND THEN RAISE EXCEPTION 'Save the Help Desk ticket with the exact return subject' USING ERRCODE='WF409'; END IF;
     IF EXISTS(SELECT FROM webos_inventory.recall_case c JOIN webos_exchange.file_revision t ON t.revision=c.ticket
         WHERE (t.owner_subject,t.item,c.ticket_key)=(who,help_book,ticket_key)) THEN
@@ -425,7 +425,8 @@ BEGIN
         RAISE EXCEPTION 'Choose your saved Fleet project and its current revision' USING ERRCODE='WF409'; END IF;
     ref_name:='Recall '||phase_value||' '||wanted;
     dest:=CASE WHEN phase_value='return' THEN 'Recall quarantine' ELSE s.destination END;
-    SELECT d.depot,d.identity,e.since INTO saved FROM webos_fleet.fact_delivery_stop d
+    BEGIN
+        SELECT d.depot,d.identity,e.since INTO STRICT saved FROM webos_fleet.fact_delivery_stop d
       JOIN webos_fleet.fact_delivery_event e ON (e.home,e.item,e.depot,e.identity[1:4])=(d.home,d.item,d.depot,d.identity)
       JOIN webos_files.revision r ON (r.subject,r.id,r.ordinal)=(e.home,e.item,e.since) AND r.actor=who
       WHERE (d.home,d.item,d.attributes->>'orderRef',d.attributes->>'destination')=(who,f.id,ref_name,dest)
@@ -434,7 +435,9 @@ BEGIN
         AND e.attributes->>'kind'='delivered'
         AND r.accepted_at>=CASE phase_value WHEN 'shipment' THEN s.sent_at WHEN 'return' THEN c.opened_at
           ELSE (SELECT t.sent_at FROM webos_inventory.recall_replacement t WHERE t.case_id=c.id) END;
-    IF NOT FOUND THEN RAISE EXCEPTION 'Save the matching delivered stop in Fleet first' USING ERRCODE='WF409'; END IF;
+    EXCEPTION WHEN no_data_found OR too_many_rows THEN
+        RAISE EXCEPTION 'Save exactly one matching delivered stop in Fleet' USING ERRCODE='WF409';
+    END;
     IF EXISTS(SELECT FROM webos_inventory.recall_fleet_link a
         WHERE (a.carrier,a.fleet_project,a.depot,a.identity)=(who,f.id,saved.depot,saved.identity)) THEN
         RAISE EXCEPTION 'The Fleet stop is already linked to another movement' USING ERRCODE='WF409'; END IF;
