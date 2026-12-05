@@ -297,18 +297,24 @@ BEGIN
         WHERE (t.business,e.owner_subject,e.item)=(b.business,b.planner,b.time_book)
         ORDER BY e.entry_key,e.sequence DESC
     ), labor AS (
-        SELECT e.event_id,e.entry_key,e.work_day,e.worked_seconds,e.currency,
-            round(e.hourly_rate*e.worked_seconds/36) AS cents,f.token
-        FROM heads e JOIN webos_exchange.revision_info f
-          ON (f.subject,f.id,f.ordinal)=(e.owner_subject,e.item,e.approved_edition)
-        JOIN webos_teams.submission s ON s.accepted=f.revision
-        JOIN webos_exchange.revision_info workerfile ON workerfile.revision=s.proposed AND workerfile.subject=b.operator
-        JOIN webos_files.revision v ON (v.subject,v.id,v.ordinal)=(f.subject,f.id,f.ordinal)
-        JOIN LATERAL webos_time.input_records(webos_time.read_native(f.subject,f.id,f.ordinal)) event
+        SELECT e.event_id,e.entry_key,e.work_day,e.worked_seconds,e.currency,round(e.hourly_rate*e.worked_seconds/36) AS cents,
+            e.item::text||'.'||e.approved_edition AS token
+        FROM heads e
+        JOIN LATERAL webos_time.input_records(webos_time.read_native(e.owner_subject,e.item,e.approved_edition)) event
           ON event.native_key=e.entry_key
-        WHERE e.worked_seconds>0 AND e.currency=b.plan->>'currency' AND v.actor=b.operator
-          AND v.accepted_at>=b.issued_at AND event.body->>'task'='Batch '||b.id
-        GROUP BY e.event_id,e.entry_key,e.work_day,e.worked_seconds,e.currency,e.hourly_rate,f.token
+        WHERE e.worked_seconds>0 AND e.currency=b.plan->>'currency' AND event.body->>'task'='Batch '||b.id
+          AND EXISTS(SELECT FROM webos_teams.submission s
+            JOIN webos_exchange.file_revision accepted ON accepted.revision=s.accepted
+            JOIN webos_exchange.file_revision base ON base.revision=s.base
+            JOIN webos_exchange.file_revision workerfile ON workerfile.revision=s.proposed AND workerfile.owner_subject=b.operator
+            JOIN webos_files.revision signed ON (signed.subject,signed.id,signed.ordinal)
+                =(accepted.owner_subject,accepted.item,accepted.ordinal)
+            JOIN LATERAL webos_time.input_records(webos_time.read_native(workerfile.owner_subject,workerfile.item,workerfile.ordinal)) worker
+                ON worker.native_key=e.entry_key AND worker.body=event.body
+            LEFT JOIN LATERAL webos_time.input_records(webos_time.read_native(base.owner_subject,base.item,base.ordinal)) prior
+                ON prior.native_key=e.entry_key
+            WHERE (accepted.owner_subject,accepted.item)=(e.owner_subject,e.item) AND accepted.ordinal<=e.approved_edition
+                AND signed.actor=b.operator AND signed.accepted_at>=b.issued_at AND prior.body IS DISTINCT FROM worker.body)
     )
     SELECT coalesce(jsonb_agg(jsonb_build_object('event',l.event_id,'entry',l.entry_key,'day',l.work_day,
         'seconds',l.worked_seconds,'costCents',l.cents,'revision',l.token) ORDER BY l.work_day,l.entry_key),'[]')
