@@ -331,7 +331,7 @@ BEGIN
     IF run.batch IS NULL THEN RAISE EXCEPTION 'The operator must sign the batch first' USING ERRCODE='WF409'; END IF;
     labor:=webos_inventory.production_labor(b);
     IF labor='[]' THEN
-        RAISE EXCEPTION 'Approve the operator’s Time Tracking entries with this exact batch task' USING ERRCODE='WF409';
+        RETURN NULL;
     END IF;
     SELECT coalesce(sum((l->>'costCents')::numeric) FILTER(WHERE l->>'kind'='input'),0),
         coalesce(sum((l->>'costCents')::numeric) FILTER(WHERE l->>'kind'='byproduct'),0)
@@ -356,7 +356,7 @@ BEGIN
     b:=webos_inventory.production_access(wanted,who);
     SELECT r.cost INTO saved FROM webos_inventory.production_receipt r WHERE r.batch=wanted;
     IF FOUND THEN RETURN saved; END IF;
-    RETURN webos_inventory.production_cost(b);
+    RETURN coalesce(webos_inventory.production_cost(b),jsonb_build_object('awaitingLabor',true));
 END $$;
 
 CREATE FUNCTION webos_inventory.production_receive(wanted uuid,reviewed text) RETURNS jsonb
@@ -370,7 +370,7 @@ BEGIN
     SELECT r.cost INTO saved FROM webos_inventory.production_receipt r WHERE r.batch=wanted;
     IF NOT FOUND THEN
         quoted:=webos_inventory.production_cost(b);
-        IF quoted->>'digest' IS DISTINCT FROM reviewed THEN
+        IF quoted IS NULL OR quoted->>'digest' IS DISTINCT FROM reviewed THEN
             RAISE EXCEPTION 'Review the current approved labor and quantities again' USING ERRCODE='WF409';
         END IF;
         book:=webos_inventory.production_stockroom(b);

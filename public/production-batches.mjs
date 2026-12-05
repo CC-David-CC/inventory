@@ -225,6 +225,10 @@ export function installProductionBatches(studio,host,context,signal) {
         const review=node('section');
         body.append(button('Review job cost',async()=>{
           const quote=await call('quote',{batch:batch.id});
+          if (quote.awaitingLabor) {
+            review.replaceChildren(node('p','Approve the operator’s Time Tracking entries for this batch before receiving.'));
+            return;
+          }
           review.replaceChildren(costs(quote));
           if (batch.role==='keeper') review.append(button('Receive finished goods',async()=>details(
             await call('receive',{batch:batch.id,digest:quote.digest}))));
