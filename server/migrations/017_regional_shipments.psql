@@ -527,7 +527,7 @@ END $$;
 CREATE FUNCTION webos_inventory.regional_expenses(f webos_files.current_app_project,s webos_inventory.regional_shipment)
 RETURNS TABLE(expense text,vendor text,minor bigint,digest text)
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
-    SELECT e.body->>'id',coalesce(e.body->>'vendor','Receipt'),webos_expense.minor_units(e.body->'amount',s.currency),r.digest
+    SELECT e.body->>'id',coalesce(nullif(e.body->>'merchant',''),'Receipt'),webos_expense.minor_units(e.body->'amount',s.currency),r.digest
     FROM webos_expense.live_expenses(webos_expense.read_native(f.subject,f.id,f.ordinal)) e
     JOIN webos_expense.receipt r ON (r.subject,r.item,r.path)=(f.subject,f.id,e.body->>'receiptPath')
     JOIN webos_expense.receipt_period p ON (p.subject,p.item,p.path)=(r.subject,r.item,r.path)
