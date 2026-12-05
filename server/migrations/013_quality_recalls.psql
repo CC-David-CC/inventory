@@ -1,0 +1,520 @@
+BEGIN;
+
+CREATE TABLE webos_inventory.recall_lot (
+    batch uuid PRIMARY KEY REFERENCES webos_inventory.production_receipt,
+    business uuid NOT NULL REFERENCES webos_business.workspace,
+    owner_id text NOT NULL REFERENCES webos_identity.subject,
+    distributor text NOT NULL REFERENCES webos_identity.subject,
+    stockroom uuid NOT NULL,
+    product text NOT NULL,
+    name text NOT NULL,
+    unit text NOT NULL,
+    bin text NOT NULL,
+    bin_name text NOT NULL,
+    quantity numeric NOT NULL CHECK(quantity>0),
+    enrolled_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX recall_lot_stockroom ON webos_inventory.recall_lot(owner_id,stockroom);
+CREATE TABLE webos_inventory.recall_shipment (
+    id uuid PRIMARY KEY,
+    batch uuid NOT NULL REFERENCES webos_inventory.recall_lot,
+    customer text NOT NULL REFERENCES webos_identity.subject,
+    destination text NOT NULL,
+    quantity numeric NOT NULL CHECK(quantity>0),
+    stock_ordinal bigint NOT NULL,
+    posted bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    sent_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX recall_shipment_lot ON webos_inventory.recall_shipment(batch);
+CREATE INDEX recall_shipment_customer ON webos_inventory.recall_shipment(customer);
+CREATE TABLE webos_inventory.recall_failure (
+    batch uuid PRIMARY KEY REFERENCES webos_inventory.recall_lot,
+    reviewer text NOT NULL REFERENCES webos_identity.subject,
+    reason text NOT NULL,
+    quarantined numeric NOT NULL CHECK(quarantined>=0),
+    stock_ordinal bigint,
+    posted bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_inventory.recall_notice (
+    shipment uuid PRIMARY KEY REFERENCES webos_inventory.recall_shipment,
+    offer uuid NOT NULL UNIQUE REFERENCES webos_exchange.offer
+);
+CREATE TABLE webos_inventory.recall_case (
+    id uuid PRIMARY KEY,
+    shipment uuid NOT NULL REFERENCES webos_inventory.recall_shipment,
+    ticket bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    ticket_key text NOT NULL,
+    quantity numeric NOT NULL CHECK(quantity>0),
+    opened_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(ticket,ticket_key)
+);
+CREATE TABLE webos_inventory.recall_replacement (
+    case_id uuid PRIMARY KEY REFERENCES webos_inventory.recall_case,
+    posted bigint NOT NULL UNIQUE REFERENCES webos_exchange.file_revision,
+    source_bin text NOT NULL,
+    sent_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_inventory.recall_fleet_link (
+    phase text NOT NULL CHECK(phase IN ('shipment','return','replacement')),
+    target uuid NOT NULL,
+    carrier text NOT NULL REFERENCES webos_identity.subject,
+    fleet_project uuid NOT NULL,
+    depot text NOT NULL,
+    identity text[] NOT NULL,
+    posted bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(phase,target),
+    UNIQUE(carrier,fleet_project,depot,identity)
+);
+ALTER TABLE webos_inventory.recall_lot ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.recall_shipment ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.recall_failure ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.recall_notice ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.recall_case ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.recall_replacement ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.recall_fleet_link ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_inventory.recall_reviewer(l webos_inventory.recall_lot,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.allowed(l.business,l.business,who,'review')
+        AND (l.owner_id=who OR who<>l.distributor)
+$$;
+
+CREATE FUNCTION webos_inventory.recall_customer(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_business.affiliation a JOIN webos_identity.account u ON u.subject=a.person AND NOT u.disabled
+        WHERE (a.business,a.person,a.relationship)=(team,who,'customer') AND a.until_at IS NULL)
+      AND webos_files.app_available_to('inventory',who) AND webos_files.app_available_to('records',who)
+      AND webos_files.app_available_to('help-desk',who);
+$$;
+
+CREATE FUNCTION webos_inventory.recall_available(l webos_inventory.recall_lot) RETURNS numeric
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT l.quantity-coalesce((SELECT sum(s.quantity) FROM webos_inventory.recall_shipment s WHERE s.batch=l.batch),0)
+        -coalesce((SELECT f.quarantined FROM webos_inventory.recall_failure f WHERE f.batch=l.batch),0);
+$$;
+
+CREATE FUNCTION webos_inventory.recall_lot_for(wanted uuid,who text) RETURNS webos_inventory.recall_lot
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE l webos_inventory.recall_lot;
+BEGIN
+    SELECT * INTO l FROM webos_inventory.recall_lot t WHERE t.batch=wanted;
+    IF l.batch IS NULL OR NOT ((l.distributor=who AND webos_inventory.farm_keeper(l.business,who))
+       OR webos_inventory.recall_reviewer(l,who)) THEN
+        RAISE EXCEPTION 'Traceable lot unavailable' USING ERRCODE='42501';
+    END IF;
+    RETURN l;
+END $$;
+
+CREATE FUNCTION webos_inventory.recall_book(l webos_inventory.recall_lot) RETURNS webos_files.current_app_project
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE f webos_files.current_app_project;
+BEGIN
+    SELECT p.* INTO f FROM webos_files.current_app_project p WHERE (p.subject,p.id,p.codec)
+        =(l.owner_id,l.stockroom,'inventory/1-json-1');
+    IF f.id IS NULL OR EXISTS(SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(l.owner_id,l.stockroom)
+        AND p.business<>l.business) THEN
+        RAISE EXCEPTION 'The original stockroom is unavailable' USING ERRCODE='WF409';
+    END IF;
+    RETURN f;
+END $$;
+
+-- While there is an enrolled balance, only a traced dispatch or quarantine
+-- can change that stock bucket. Other bins and products retain native saves.
+CREATE FUNCTION webos_inventory.recall_protect_stock() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_inventory.recall_lot l
+      WHERE (l.owner_id,l.stockroom)=(NEW.subject,NEW.id) AND webos_inventory.recall_available(l)>0
+        AND EXISTS(SELECT FROM webos_inventory.stock_fact f WHERE (f.subject,f.item,f.scope,f.product,f.location)
+             =(l.owner_id,l.stockroom,'',l.product,l.bin) AND (f.since=NEW.ordinal OR f.until=NEW.ordinal))
+        AND NOT EXISTS(SELECT FROM webos_inventory.recall_shipment s WHERE s.batch=l.batch AND s.stock_ordinal=NEW.ordinal AND s.posted IS NULL)
+        AND NOT EXISTS(SELECT FROM webos_inventory.recall_failure f WHERE f.batch=l.batch AND f.stock_ordinal=NEW.ordinal AND f.posted IS NULL)) THEN
+        RAISE EXCEPTION 'Dispatch or quarantine this enrolled lot from Quality and recalls' USING ERRCODE='WF409';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER recall_protect_inventory_stock AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='inventory/1-json-1') EXECUTE FUNCTION webos_inventory.recall_protect_stock();
+
+CREATE FUNCTION webos_inventory.recall_stock_issue(l webos_inventory.recall_lot,
+    f webos_files.current_app_project,where_id text,qty numeric,who text,reference_id uuid,action text) RETURNS bigint
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE doc jsonb:=webos_inventory.read_native(f.subject,f.id,f.ordinal); product record; bin jsonb; event jsonb;
+    stamp timestamptz:=clock_timestamp(); at_ms bigint:=floor(extract(epoch FROM stamp)*1000)::bigint;
+BEGIN
+    SELECT p.value,p.n INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY p(value,n)
+        WHERE (p.value->>'id',p.value->>'unit')=(l.product,l.unit)
+          AND p.value->'archived' IS DISTINCT FROM 'true' AND p.value->>'kit' IS DISTINCT FROM 'sell';
+    SELECT b INTO bin FROM jsonb_array_elements(doc#>'{backup,data,locations}') b WHERE b->>'id'=where_id;
+    IF product.value IS NULL OR bin IS NULL THEN RAISE EXCEPTION 'The original lot item or bin is unavailable' USING ERRCODE='WF409'; END IF;
+    product.value:=webos_inventory.apply_movement(product.value,where_id,-qty,at_ms);
+    doc:=jsonb_set(doc,ARRAY['backup','data','products',(product.n-1)::text],product.value);
+    event:=jsonb_build_object('id','recall-'||action||'-'||reference_id,'at',at_ms,'kind','remove','productId',l.product,
+        'name',l.name,'unit',l.unit,'delta',-qty,'quantity',product.value->'quantity','reason','other','locationId',where_id,
+        'locationName',bin->'name','recallBatch',l.batch,'recallAction',action,'note','Recall trace '||action||' · '||l.batch);
+    doc:=jsonb_set(doc,'{backup,data,activity}',jsonb_build_array(event)||(doc#>'{backup,data,activity}'));
+    RETURN webos_inventory.production_stock_edition(f,doc,who,stamp);
+END $$;
+
+CREATE FUNCTION webos_inventory.recall_fleet_summary(kind_value text,ref_id uuid) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('revision',r.token,'identity',m.identity,'depot',m.depot)
+    FROM webos_inventory.recall_fleet_link m JOIN webos_exchange.revision_info r ON r.revision=m.posted
+    WHERE (m.phase,m.target)=(kind_value,ref_id);
+$$;
+
+CREATE FUNCTION webos_inventory.recall_recipient_rows(s webos_inventory.recall_shipment) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('id',s.id,'customer',a.username,'destination',s.destination,'quantity',s.quantity,
+        'reference','Recall shipment '||s.id,'ticketTitle','Return for recall '||s.id,
+        'notice',n.offer,'noticeAccepted',ac.offer IS NOT NULL,'fleet',webos_inventory.recall_fleet_summary('shipment',s.id),
+        'cases',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',c.id,'quantity',c.quantity,'ticketRevision',t.token,
+            'ticketKey',c.ticket_key,'returnReference','Recall return '||c.id,'returnFleet',webos_inventory.recall_fleet_summary('return',c.id),
+            'replacementReference','Recall replacement '||c.id,'replacementRevision',r.token,
+            'replacementFleet',webos_inventory.recall_fleet_summary('replacement',c.id)) ORDER BY c.opened_at,c.id),'[]')
+            FROM webos_inventory.recall_case c JOIN webos_exchange.revision_info t ON t.revision=c.ticket
+            LEFT JOIN webos_inventory.recall_replacement rr ON rr.case_id=c.id
+            LEFT JOIN webos_exchange.revision_info r ON r.revision=rr.posted WHERE c.shipment=s.id))
+    FROM webos_identity.account a LEFT JOIN webos_inventory.recall_notice n ON n.shipment=s.id
+    LEFT JOIN webos_exchange.acceptance ac ON ac.offer=n.offer WHERE a.subject=s.customer;
+$$;
+
+CREATE FUNCTION webos_inventory.recall_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); l webos_inventory.recall_lot;
+BEGIN
+    l:=webos_inventory.recall_lot_for(wanted,who);
+    RETURN jsonb_build_object('id',l.batch,'product',l.name,'unit',l.unit,'quantity',l.quantity,'bin',l.bin_name,
+        'mayReview',webos_inventory.recall_reviewer(l,who),'mayDistribute',l.distributor=who,
+        'available',webos_inventory.recall_available(l),'source',(SELECT jsonb_build_object('name',b.plan->>'title',
+            'materialRevision',x.token,'outputRevision',y.token,'inputs',(SELECT jsonb_agg(line) FROM jsonb_array_elements(r.lines) line
+              WHERE line->>'kind'='input')) FROM webos_inventory.production_batch b JOIN webos_inventory.production_run r ON r.batch=b.id
+            JOIN webos_inventory.production_receipt q ON q.batch=b.id
+            JOIN webos_exchange.revision_info x ON x.revision=r.posted JOIN webos_exchange.revision_info y ON y.revision=q.posted WHERE b.id=l.batch),
+        'failure',(SELECT jsonb_build_object('reason',f.reason,'quarantined',f.quarantined,'revision',r.token,
+             'returned',coalesce((SELECT sum(c.quantity) FROM webos_inventory.recall_case c
+                JOIN webos_inventory.recall_shipment s ON s.id=c.shipment JOIN webos_inventory.recall_fleet_link m
+                ON (m.phase,m.target)=('return',c.id) WHERE s.batch=l.batch),0))
+             FROM webos_inventory.recall_failure f LEFT JOIN webos_exchange.revision_info r ON r.revision=f.posted WHERE f.batch=l.batch),
+        'customers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+            FROM webos_identity.account a WHERE l.distributor=who AND a.subject NOT IN(l.owner_id,l.distributor)
+            AND webos_inventory.recall_customer(l.business,a.subject)),
+        'recipients',(SELECT coalesce(jsonb_agg(webos_inventory.recall_recipient_rows(s) ORDER BY s.sent_at,s.id),'[]')
+            FROM webos_inventory.recall_shipment s WHERE s.batch=l.batch));
+END $$;
+
+CREATE FUNCTION webos_inventory.recall_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read');
+BEGIN
+    RETURN jsonb_build_object(
+        'production',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'title',b.plan->>'title',
+            'workers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+                FROM webos_teams.member m JOIN webos_identity.account a ON a.subject=m.subject
+                WHERE m.business=b.business AND a.subject<>who AND webos_inventory.farm_keeper(b.business,a.subject)))
+            ORDER BY b.issued_at DESC),'[]')
+            FROM webos_inventory.production_batch b JOIN webos_inventory.production_receipt p ON p.batch=b.id
+            WHERE b.planner=who AND webos_inventory.replenish_buyer(b.business,who)
+            AND NOT EXISTS(SELECT FROM webos_inventory.recall_lot l WHERE l.batch=b.id)),
+        'lots',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',l.batch,'product',l.name,'bin',l.bin_name)
+            ORDER BY l.enrolled_at DESC),'[]') FROM webos_inventory.recall_lot l
+            WHERE (l.distributor=who AND webos_inventory.farm_keeper(l.business,who)) OR webos_inventory.recall_reviewer(l,who)),
+        'notices',(SELECT coalesce(jsonb_agg(webos_inventory.recall_recipient_rows(s)||jsonb_build_object('product',l.name,
+            'unit',l.unit,'reason',f.reason) ORDER BY s.sent_at DESC),'[]')
+            FROM webos_inventory.recall_shipment s JOIN webos_inventory.recall_lot l ON l.batch=s.batch
+            JOIN webos_inventory.recall_failure f ON f.batch=s.batch JOIN webos_inventory.recall_notice n ON n.shipment=s.id
+            WHERE s.customer=who));
+END $$;
+
+CREATE FUNCTION webos_inventory.recall_enroll(wanted uuid,distributor_id text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); p webos_inventory.production_batch; l webos_inventory.recall_lot;
+    f webos_files.current_app_project; row jsonb; posted_ordinal bigint; qty numeric; location_id text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT b.* INTO p FROM webos_inventory.production_batch b WHERE b.id=wanted AND b.planner=who;
+    IF NOT FOUND OR NOT webos_inventory.replenish_buyer(p.business,who) OR distributor_id=who
+        OR NOT webos_inventory.farm_keeper(p.business,distributor_id) THEN
+        RAISE EXCEPTION 'Choose an appointed distributor for the original batch' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO l FROM webos_inventory.recall_lot a WHERE a.batch=wanted;
+    IF FOUND THEN
+        IF l.distributor<>distributor_id THEN RAISE EXCEPTION 'The enrolled distributor differs' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.recall_details(wanted);
+    END IF;
+    f:=webos_inventory.production_stockroom(p);
+    SELECT r.ordinal,o INTO posted_ordinal,row FROM webos_inventory.production_receipt a
+        JOIN webos_exchange.file_revision r ON r.revision=a.posted
+        CROSS JOIN LATERAL jsonb_array_elements(a.cost->'outputs') o WHERE a.batch=wanted AND o->>'kind'='output';
+    IF NOT FOUND THEN RAISE EXCEPTION 'Receive the signed batch before enrolling it' USING ERRCODE='WF409'; END IF;
+    qty:=(row->>'quantity')::numeric;
+    location_id:=p.plan->>'stockTo';
+    IF qty IS DISTINCT FROM (SELECT coalesce(sum(s.quantity),0)/1000 FROM webos_inventory.stock_fact s
+         WHERE (s.subject,s.item,s.scope,s.product,s.location)=(who,f.id,'',row->>'product',location_id) AND s.until IS NULL)
+       OR EXISTS(SELECT FROM webos_inventory.stock_fact s
+          WHERE (s.subject,s.item,s.scope,s.product,s.location)=(who,f.id,'',row->>'product',location_id)
+          AND (s.since>posted_ordinal OR s.until>posted_ordinal
+               OR (s.since<posted_ordinal AND (s.until IS NULL OR s.until>=posted_ordinal)))) THEN
+        RAISE EXCEPTION 'Enroll the entire batch from its separate finished-goods bin before distributing it' USING ERRCODE='WF409';
+    END IF;
+    INSERT INTO webos_inventory.recall_lot(batch,business,owner_id,distributor,stockroom,product,name,unit,bin,bin_name,quantity)
+      VALUES(wanted,p.business,who,distributor_id,f.id,row->>'product',row->>'name',row->>'unit',location_id,p.plan->>'receivingLocation',qty);
+    RETURN webos_inventory.recall_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.recall_dispatch(wanted uuid,target uuid,customer_id text,destination_value text,qty numeric)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); l webos_inventory.recall_lot;
+    f webos_files.current_app_project; prior webos_inventory.recall_shipment; ref bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    l:=webos_inventory.recall_lot_for(wanted,who);
+    IF who<>l.distributor OR customer_id IN(l.distributor,l.owner_id) OR NOT webos_inventory.recall_customer(l.business,customer_id) THEN
+        RAISE EXCEPTION 'The assigned distributor must choose an eligible customer' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO prior FROM webos_inventory.recall_shipment s WHERE s.id=target;
+    IF FOUND THEN
+        IF (prior.batch,prior.customer,prior.destination,prior.quantity) IS DISTINCT FROM (wanted,customer_id,destination_value,qty) THEN
+            RAISE EXCEPTION 'This dispatch was already signed with different terms' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_inventory.recall_details(wanted);
+    END IF;
+    IF qty<=0 OR qty>webos_inventory.recall_available(l) OR EXISTS(SELECT FROM webos_inventory.recall_failure WHERE batch=wanted) THEN
+        RAISE EXCEPTION 'The lot is recalled or lacks the requested available quantity' USING ERRCODE='WF409';
+    END IF;
+    f:=webos_inventory.recall_book(l);
+    INSERT INTO webos_inventory.recall_shipment(id,batch,customer,destination,quantity,stock_ordinal)
+        VALUES(target,wanted,customer_id,destination_value,qty,f.ordinal+1);
+    ref:=webos_inventory.recall_stock_issue(l,f,l.bin,qty,who,target,'dispatch');
+    UPDATE webos_inventory.recall_shipment SET posted=ref WHERE id=target;
+    RETURN webos_inventory.recall_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.recall_fail(wanted uuid,reason_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); l webos_inventory.recall_lot; f webos_files.current_app_project;
+    prior webos_inventory.recall_failure; qty numeric; ref bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    l:=webos_inventory.recall_lot_for(wanted,who);
+    IF NOT webos_inventory.recall_reviewer(l,who) THEN RAISE EXCEPTION 'An appointed quality reviewer is required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_inventory.recall_failure a WHERE a.batch=wanted;
+    IF FOUND THEN
+        IF prior.reason<>reason_value THEN RAISE EXCEPTION 'The signed inspection differs' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.recall_details(wanted);
+    END IF;
+    qty:=webos_inventory.recall_available(l);
+    f:=webos_inventory.recall_book(l);
+    INSERT INTO webos_inventory.recall_failure(batch,reviewer,reason,quarantined,stock_ordinal)
+        VALUES(wanted,who,reason_value,qty,CASE WHEN qty>0 THEN f.ordinal+1 END);
+    IF qty>0 THEN
+        ref:=webos_inventory.recall_stock_issue(l,f,l.bin,qty,who,wanted,'quarantine');
+        UPDATE webos_inventory.recall_failure SET posted=ref WHERE batch=wanted;
+    END IF;
+    RETURN webos_inventory.recall_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.recall_notice_send(shipment_id uuid,target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); l webos_inventory.recall_lot; s webos_inventory.recall_shipment;
+    failure webos_inventory.recall_failure; file record; filename text; raw bytea; token text; offered jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO s FROM webos_inventory.recall_shipment d WHERE d.id=shipment_id;
+    l:=webos_inventory.recall_lot_for(s.batch,who);
+    IF NOT webos_inventory.recall_reviewer(l,who) THEN RAISE EXCEPTION 'An appointed quality reviewer is required' USING ERRCODE='42501'; END IF;
+    IF EXISTS(SELECT FROM webos_inventory.recall_notice n WHERE n.shipment=shipment_id) THEN
+        RETURN webos_inventory.recall_details(l.batch);
+    END IF;
+    SELECT * INTO failure FROM webos_inventory.recall_failure a WHERE a.batch=l.batch;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Record the failed inspection first' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_records.exchange_actor();
+    SELECT convert_to('Field,Value'||E'\r\n'||string_agg(webos_inventory.replenish_csv_cell(label)||','||
+        webos_inventory.replenish_csv_cell(value),E'\r\n' ORDER BY pos)||E'\r\n','UTF8') INTO raw
+    FROM (VALUES (1,'Batch',l.batch::text),(2,'Item',l.name),(3,'Quantity',trim_scale(s.quantity)::text),
+        (4,'Unit',l.unit),(5,'Reason',failure.reason),(6,'Destination',s.destination),
+        (7,'Shipment','Recall shipment '||s.id),(8,'Help Desk subject','Return for recall '||s.id)) rows(pos,label,value);
+    filename:='Recall notice '||s.id||'.csv';
+    SELECT * INTO STRICT file FROM webos_files.accept_file(ARRAY[filename],NULL,raw,encode(sha256(raw),'hex'),NULL);
+    token:=file.id::text||'.'||file.ordinal;
+    offered:=webos_exchange.issue('records',target,s.customer,'Recall shipment '||s.id,ARRAY[filename],token,
+        jsonb_build_array(jsonb_build_object('path',jsonb_build_array(filename),'revision',token)));
+    INSERT INTO webos_inventory.recall_notice VALUES(s.id,(offered->>'id')::uuid);
+    RETURN webos_inventory.recall_details(l.batch);
+END $$;
+
+CREATE FUNCTION webos_inventory.recall_helpdesk_books(shipment_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read');
+BEGIN
+    IF NOT EXISTS(SELECT FROM webos_inventory.recall_shipment s JOIN webos_inventory.recall_notice n ON n.shipment=s.id
+        JOIN webos_exchange.acceptance a ON a.offer=n.offer WHERE s.id=shipment_id AND s.customer=who) THEN
+        RAISE EXCEPTION 'Accept your addressed notice in Records first' USING ERRCODE='42501'; END IF;
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',p.id,'title',p.title,'revision',p.id::text||'.'||p.ordinal)
+        ORDER BY p.title,p.id),'[]') FROM webos_files.current_app_project p
+        WHERE (p.subject,p.codec)=(who,'help-desk/1-json-1') AND webos_files.app_available_to('help-desk',who));
+END $$;
+
+CREATE FUNCTION webos_inventory.recall_request(shipment_id uuid,target uuid,help_book uuid,expected text,qty numeric)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); s webos_inventory.recall_shipment; l webos_inventory.recall_lot;
+    f webos_files.current_app_project; r webos_inventory.recall_case; ticket_key text; ref bigint; wanted_title text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO s FROM webos_inventory.recall_shipment d WHERE (d.id,d.customer)=(shipment_id,who);
+    IF NOT FOUND OR NOT webos_files.app_available_to('help-desk',who)
+      OR NOT EXISTS(SELECT FROM webos_inventory.recall_notice n JOIN webos_exchange.received_file d ON d.offer=n.offer WHERE n.shipment=s.id) THEN
+        RAISE EXCEPTION 'Accept your addressed notice in Records first' USING ERRCODE='42501'; END IF;
+    SELECT * INTO r FROM webos_inventory.recall_case c WHERE c.id=target;
+    IF FOUND THEN
+        IF (r.shipment,r.quantity) IS DISTINCT FROM (shipment_id,qty) OR NOT EXISTS(SELECT FROM webos_exchange.file_revision t
+          WHERE t.revision=r.ticket AND (t.item,t.item::text||'.'||t.ordinal)=(help_book,expected)) THEN
+            RAISE EXCEPTION 'That return already has different terms' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_inventory.recall_recipient_rows(s);
+    END IF;
+    SELECT * INTO STRICT l FROM webos_inventory.recall_lot t WHERE t.batch=s.batch;
+    PERFORM webos_inventory.units(to_jsonb(qty),l.unit='each');
+    IF qty<=0 OR qty+coalesce((SELECT sum(c.quantity) FROM webos_inventory.recall_case c WHERE c.shipment=s.id),0)>s.quantity THEN
+        RAISE EXCEPTION 'Return quantity must fit the original shipment' USING ERRCODE='WF409'; END IF;
+    SELECT p.* INTO f FROM webos_files.current_app_project p WHERE (p.subject,p.id,p.codec)=(who,help_book,'help-desk/1-json-1')
+        AND p.id::text||'.'||p.ordinal=expected;
+    IF f.id IS NULL OR EXISTS(SELECT FROM webos_teams.working_copy c WHERE (c.worker,c.item)=(who,help_book)) THEN
+        RAISE EXCEPTION 'Save and choose your own original Help Desk ticket' USING ERRCODE='WF409'; END IF;
+    wanted_title:='Return for recall '||s.id;
+    SELECT a->>0 INTO ticket_key FROM jsonb_array_elements(webos_helpdesk.read_native(who,f.id,f.ordinal)->'records') a
+        WHERE a->>0 ~ '^hd:[A-Za-z0-9_-]+:t:[0-9]+$' AND a#>>'{1,subject}'=wanted_title;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Save the Help Desk ticket with the exact return subject' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_inventory.recall_case c JOIN webos_exchange.file_revision t ON t.revision=c.ticket
+        WHERE (t.owner_subject,t.item,c.ticket_key)=(who,help_book,ticket_key)) THEN
+        RAISE EXCEPTION 'Use a new Help Desk ticket for another return' USING ERRCODE='WF409'; END IF;
+    ref:=webos_exchange.reference(who,f.id,f.ordinal);
+    INSERT INTO webos_inventory.recall_case(id,shipment,ticket,ticket_key,quantity) VALUES(target,s.id,ref,ticket_key,qty);
+    RETURN webos_inventory.recall_recipient_rows(s);
+END $$;
+
+CREATE FUNCTION webos_inventory.recall_fleet_attach(wanted uuid,phase_value text,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); l webos_inventory.recall_lot;
+    s webos_inventory.recall_shipment; c webos_inventory.recall_case; prior webos_inventory.recall_fleet_link;
+    f webos_files.current_app_project; ref_name text; dest text; saved record; accepted bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF phase_value='shipment' THEN
+        SELECT * INTO s FROM webos_inventory.recall_shipment a WHERE a.id=wanted;
+    ELSIF phase_value IN ('return','replacement') THEN
+        SELECT * INTO c FROM webos_inventory.recall_case a WHERE a.id=wanted;
+        SELECT * INTO s FROM webos_inventory.recall_shipment a WHERE a.id=c.shipment;
+    END IF;
+    l:=webos_inventory.recall_lot_for(s.batch,who);
+    IF who<>l.distributor OR NOT webos_files.app_available_to('fleet',who) THEN
+        RAISE EXCEPTION 'Only the assigned distributor may confirm Fleet evidence' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_inventory.recall_fleet_link a WHERE (a.phase,a.target)=(phase_value,wanted);
+    IF FOUND THEN
+        IF (prior.fleet_project,(SELECT r.token FROM webos_exchange.revision_info r WHERE r.revision=prior.posted))
+           IS DISTINCT FROM (project_id,expected) THEN RAISE EXCEPTION 'The original Fleet proof differs' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.recall_details(l.batch);
+    END IF;
+    IF phase_value='replacement' AND NOT EXISTS(SELECT FROM webos_inventory.recall_replacement a WHERE a.case_id=c.id) THEN
+        RAISE EXCEPTION 'Issue the replacement stock first' USING ERRCODE='WF409'; END IF;
+    SELECT p.* INTO f FROM webos_files.current_app_project p WHERE (p.subject,p.id,p.codec)=(who,project_id,'fleet/1-json-1')
+        AND p.id::text||'.'||p.ordinal=expected;
+    IF f.id IS NULL OR EXISTS(SELECT FROM webos_teams.working_copy copy WHERE (copy.worker,copy.item)=(who,project_id)) THEN
+        RAISE EXCEPTION 'Choose your saved Fleet project and its current revision' USING ERRCODE='WF409'; END IF;
+    ref_name:='Recall '||phase_value||' '||wanted;
+    dest:=CASE WHEN phase_value='return' THEN 'Recall quarantine' ELSE s.destination END;
+    SELECT d.depot,d.identity,e.since INTO saved FROM webos_fleet.fact_delivery_stop d
+      JOIN webos_fleet.fact_delivery_event e ON (e.home,e.item,e.depot,e.identity[1:4])=(d.home,d.item,d.depot,d.identity)
+      JOIN webos_files.revision r ON (r.subject,r.id,r.ordinal)=(e.home,e.item,e.since) AND r.actor=who
+      WHERE (d.home,d.item,d.attributes->>'orderRef',d.attributes->>'destination')=(who,f.id,ref_name,dest)
+        AND d.since<=f.ordinal AND (d.until IS NULL OR f.ordinal<d.until)
+        AND e.since<=f.ordinal AND (e.until IS NULL OR f.ordinal<e.until)
+        AND e.attributes->>'kind'='delivered'
+        AND r.accepted_at>=CASE phase_value WHEN 'shipment' THEN s.sent_at WHEN 'return' THEN c.opened_at
+          ELSE (SELECT t.sent_at FROM webos_inventory.recall_replacement t WHERE t.case_id=c.id) END;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Save the matching delivered stop in Fleet first' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_inventory.recall_fleet_link a
+        WHERE (a.carrier,a.fleet_project,a.depot,a.identity)=(who,f.id,saved.depot,saved.identity)) THEN
+        RAISE EXCEPTION 'The Fleet stop is already linked to another movement' USING ERRCODE='WF409'; END IF;
+    accepted:=webos_exchange.reference(who,f.id,f.ordinal);
+    INSERT INTO webos_inventory.recall_fleet_link(phase,target,carrier,fleet_project,depot,identity,posted)
+        VALUES(phase_value,wanted,who,f.id,saved.depot,saved.identity,accepted);
+    RETURN webos_inventory.recall_details(l.batch);
+END $$;
+
+CREATE FUNCTION webos_inventory.recall_fleet_books(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); l webos_inventory.recall_lot;
+BEGIN
+    l:=webos_inventory.recall_lot_for(wanted,who);
+    IF who<>l.distributor OR NOT webos_files.app_available_to('fleet',who) THEN
+        RAISE EXCEPTION 'Fleet evidence is available to the assigned distributor' USING ERRCODE='42501'; END IF;
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',p.id,'title',p.title,'revision',p.id::text||'.'||p.ordinal)
+        ORDER BY p.title,p.id),'[]') FROM webos_files.current_app_project p
+        WHERE (p.subject,p.codec)=(who,'fleet/1-json-1'));
+END $$;
+
+CREATE FUNCTION webos_inventory.recall_replacement_bins(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); l webos_inventory.recall_lot; f webos_files.current_app_project;
+BEGIN
+    l:=webos_inventory.recall_lot_for(wanted,who);
+    IF who<>l.distributor THEN RAISE EXCEPTION 'Only the assigned distributor may issue replacement stock' USING ERRCODE='42501'; END IF;
+    f:=webos_inventory.recall_book(l);
+    RETURN (SELECT coalesce(jsonb_agg(jsonb_build_object('id',s.location,'label',loc->>'name','available',s.qty)
+        ORDER BY loc->>'name',s.location),'[]') FROM (
+        SELECT x.location,sum(x.quantity)/1000 AS qty FROM webos_inventory.stock_fact x
+          WHERE (x.subject,x.item,x.scope,x.product)=(l.owner_id,l.stockroom,'',l.product)
+            AND x.until IS NULL AND x.location<>l.bin AND NOT EXISTS(SELECT FROM webos_inventory.recall_lot t
+                WHERE (t.owner_id,t.stockroom,t.product,t.bin)=(x.subject,x.item,x.product,x.location)
+                    AND webos_inventory.recall_available(t)>0) GROUP BY x.location
+    ) s JOIN LATERAL jsonb_array_elements(webos_inventory.read_native(f.subject,f.id,f.ordinal)#>'{backup,data,locations}') loc
+      ON loc->>'id'=s.location);
+END $$;
+
+CREATE FUNCTION webos_inventory.recall_replace(wanted uuid,source_id text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); l webos_inventory.recall_lot;
+    c webos_inventory.recall_case; s webos_inventory.recall_shipment; r webos_inventory.recall_replacement;
+    f webos_files.current_app_project; ref bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO c FROM webos_inventory.recall_case t WHERE t.id=wanted;
+    SELECT * INTO s FROM webos_inventory.recall_shipment t WHERE t.id=c.shipment;
+    l:=webos_inventory.recall_lot_for(s.batch,who);
+    IF who<>l.distributor THEN RAISE EXCEPTION 'Only the assigned distributor may issue replacements' USING ERRCODE='42501'; END IF;
+    SELECT * INTO r FROM webos_inventory.recall_replacement t WHERE t.case_id=wanted;
+    IF FOUND THEN
+        IF r.source_bin<>source_id THEN RAISE EXCEPTION 'The replacement already has a different source' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.recall_details(l.batch);
+    END IF;
+    IF NOT EXISTS(SELECT FROM webos_inventory.recall_fleet_link t WHERE (t.phase,t.target)=('return',wanted))
+      OR NOT EXISTS(SELECT FROM jsonb_array_elements(webos_inventory.recall_replacement_bins(l.batch)) b
+          WHERE b->>'id'=source_id AND (b->>'available')::numeric>=c.quantity) THEN
+        RAISE EXCEPTION 'Verify the returned goods and choose a separate available stock bin' USING ERRCODE='WF409'; END IF;
+    f:=webos_inventory.recall_book(l);
+    ref:=webos_inventory.recall_stock_issue(l,f,source_id,c.quantity,who,wanted,'replacement');
+    INSERT INTO webos_inventory.recall_replacement(case_id,posted,source_bin) VALUES(wanted,ref,source_id);
+    RETURN webos_inventory.recall_details(l.batch);
+END $$;
+
+REVOKE ALL ON FUNCTION webos_inventory.recall_reviewer(webos_inventory.recall_lot,text),
+    webos_inventory.recall_customer(uuid,text),webos_inventory.recall_available(webos_inventory.recall_lot),
+    webos_inventory.recall_lot_for(uuid,text),webos_inventory.recall_book(webos_inventory.recall_lot),
+    webos_inventory.recall_protect_stock(),
+    webos_inventory.recall_stock_issue(webos_inventory.recall_lot,webos_files.current_app_project,text,numeric,text,uuid,text),
+    webos_inventory.recall_fleet_summary(text,uuid),webos_inventory.recall_recipient_rows(webos_inventory.recall_shipment),
+    webos_inventory.recall_list(),webos_inventory.recall_details(uuid),webos_inventory.recall_enroll(uuid,text),
+    webos_inventory.recall_dispatch(uuid,uuid,text,text,numeric),webos_inventory.recall_fail(uuid,text),
+    webos_inventory.recall_notice_send(uuid,uuid),webos_inventory.recall_helpdesk_books(uuid),
+    webos_inventory.recall_request(uuid,uuid,uuid,text,numeric),webos_inventory.recall_fleet_attach(uuid,text,uuid,text),
+    webos_inventory.recall_fleet_books(uuid),webos_inventory.recall_replacement_bins(uuid),webos_inventory.recall_replace(uuid,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_inventory.recall_list(),webos_inventory.recall_details(uuid),webos_inventory.recall_enroll(uuid,text),
+    webos_inventory.recall_dispatch(uuid,uuid,text,text,numeric),webos_inventory.recall_fail(uuid,text),
+    webos_inventory.recall_notice_send(uuid,uuid),webos_inventory.recall_helpdesk_books(uuid),
+    webos_inventory.recall_request(uuid,uuid,uuid,text,numeric),webos_inventory.recall_fleet_attach(uuid,text,uuid,text),
+    webos_inventory.recall_fleet_books(uuid),webos_inventory.recall_replacement_bins(uuid),webos_inventory.recall_replace(uuid,text) TO :"files_role";
+
+COMMIT;

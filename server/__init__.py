@@ -52,6 +52,21 @@ PRODUCTION_FIELDS = {
     'production-publish': ('batch','target'),
 }
 
+RECALL_FIELDS = {
+    'recall-list': (),
+    'recall-details': ('batch',),
+    'recall-enroll': ('batch','distributor'),
+    'recall-dispatch': ('batch','target','customer','destination','quantity'),
+    'recall-fail': ('batch','reason'),
+    'recall-notice-send': ('shipment','target'),
+    'recall-helpdesk-books': ('shipment',),
+    'recall-request': ('shipment','target','helpBook','revision','quantity'),
+    'recall-fleet-attach': ('target','phase','project','revision'),
+    'recall-fleet-books': ('batch',),
+    'recall-replacement-bins': ('batch',),
+    'recall-replace': ('case','source'),
+}
+
 
 def identifier(value):
     try:
@@ -194,6 +209,28 @@ def production_value(request, field):
     raise Denied('Review the production batch form')
 
 
+def recall_value(request, field):
+    value = request[field]
+    if field in ('batch','target','shipment','project','helpBook','case'):
+        return UUID(identifier(value))
+    if field == 'revision':
+        project_revision(identifier(request.get('project') or request.get('helpBook')),value)
+        return value
+    if field in ('distributor','customer') and isinstance(value,str) and value.startswith('user:'):
+        identifier(value[5:])
+        return value
+    if field == 'quantity':
+        return Decimal(str(production_quantity(value,.001)))
+    if field == 'phase' and value in ('shipment','return','replacement'):
+        return value
+    if field == 'source' and isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}',value):
+        return value
+    if field in ('destination','reason') and isinstance(value,str) and value == value.strip() and not '\x00' in value:
+        if 1 <= len(value) <= (160 if field == 'destination' else 600):
+            return value
+    raise Denied('Review the recall form')
+
+
 def workflow_request(store, principal, request, fields, value, writes):
     operation = request['operation']
     exact(request,('resource','operation',*fields))
@@ -221,6 +258,10 @@ def dispatch(store, principal, request):
     if operation in PRODUCTION_FIELDS:
         return workflow_request(store,principal,request,PRODUCTION_FIELDS[operation],production_value,
                                 ('production-issue','production-complete','production-receive','production-publish'))
+    if operation in RECALL_FIELDS:
+        return workflow_request(store,principal,request,RECALL_FIELDS[operation],recall_value,
+                                ('recall-enroll','recall-dispatch','recall-fail','recall-notice-send','recall-request',
+                                 'recall-fleet-attach','recall-replace'))
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:
         result = dispatch_project(store,principal,request,app='inventory',catalog_projects=True)
         if operation == 'team-app-submit':
