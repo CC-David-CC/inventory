@@ -1,6 +1,7 @@
-/** Currencies offered for cost/value display. Codes are ISO 4217. */
+/** Currencies offered for cost and value display, including WebOS CodiCoin. */
 export const CURRENCIES = [
   { code: 'USD', name: 'US Dollar' },
+  { code: 'XCC', name: 'CodiCoin' },
   { code: 'EUR', name: 'Euro' },
   { code: 'GBP', name: 'British Pound' },
   { code: 'JPY', name: 'Japanese Yen' },

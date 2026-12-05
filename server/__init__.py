@@ -187,6 +187,29 @@ BARTER_FIELDS = {
 }
 BARTER_WRITES = ('barter-offer', 'barter-accept', 'barter-dispatch', 'barter-receive', 'barter-bind',
                  'barter-record-transfer', 'barter-post')
+AGENCY_SOURCE = ('project', 'revision')
+AGENCY_ORIGIN = ('business', *AGENCY_SOURCE, 'stockroom', 'stockRevision')
+AGENCY_FIELDS = {
+    'agency-list': (),
+    'agency-details': ('mission',),
+    'agency-pdf': ('mission',),
+    'agency-options': AGENCY_ORIGIN,
+    'agency-offer': ('mission', *AGENCY_ORIGIN, 'terms'),
+    'agency-sign-agent': ('mission', 'business', 'digest'),
+    'agency-supplier-options': ('mission', 'business', *AGENCY_SOURCE),
+    'agency-sign-supplier': ('mission', 'business', *AGENCY_SOURCE, 'product', 'location', 'digest'),
+    'agency-expense-options': ('mission', *AGENCY_SOURCE),
+    'agency-attach-expense': ('mission', *AGENCY_SOURCE, 'expense'),
+    'agency-expense-original': ('mission',),
+    'agency-record': ('mission', 'phase', 'reference'),
+    'agency-release': ('mission',),
+    'agency-receive': ('mission', 'quantity', 'note'),
+    'agency-ledger-options': ('mission', *AGENCY_SOURCE),
+    'agency-bind': ('mission', *AGENCY_SOURCE, 'book', 'mapping'),
+    'agency-post': ('mission', 'stage'),
+}
+AGENCY_WRITES = ('agency-offer', 'agency-sign-agent', 'agency-sign-supplier', 'agency-attach-expense', 'agency-record',
+                 'agency-release', 'agency-receive', 'agency-bind', 'agency-post')
 
 
 def identifier(value):
@@ -645,6 +668,48 @@ def barter_value(request, field):
     return regional_text(value, 500 if field=='note' else 160)
 
 
+def agency_terms(value):
+    if not isinstance(value, dict):
+        raise Denied('Review the market authorization')
+    exact(value, ('contract', 'document', 'pdf', 'product', 'location', 'agent', 'supplier',
+                  'quantity', 'market', 'purchaseCap', 'commission', 'feeCap'))
+    if not isinstance(value['pdf'], str) or not re.fullmatch(r'[a-f0-9]{64}', value['pdf']):
+        raise Denied('Choose the original buying agreement')
+    return Jsonb({**value, **{field: regional_text(value[field], 160)
+                              for field in ('contract', 'document', 'product', 'location', 'market')},
+                  **{field: barter_person(value[field]) for field in ('agent', 'supplier')},
+                  **{field: integer(value[field], 1 if field=='purchaseCap' else 0, 90_071_992_547_409)
+                     for field in ('purchaseCap', 'commission', 'feeCap')},
+                  'quantity': production_quantity(value['quantity'], .001)})
+
+
+def agency_value(request, field):
+    value = request[field]
+    if field in ('mission', 'business', 'project', 'stockroom'):
+        return UUID(identifier(value))
+    if field in ('revision', 'stockRevision'):
+        project_revision(identifier(request['project' if field=='revision' else 'stockroom']), value)
+        return value
+    if field == 'terms':
+        return agency_terms(value)
+    if field == 'digest':
+        if isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value):
+            return value
+        raise Denied('Review the exact authorization')
+    if field == 'quantity':
+        return Jsonb(production_quantity(value, .001))
+    if field == 'mapping':
+        if not isinstance(value, dict):
+            raise Denied('Choose the principal’s original accounts')
+        exact(value, ('held', 'wallet', 'stock', 'fee', 'commission'))
+        return Jsonb({key: regional_text(item, 160) for key, item in value.items()})
+    if field == 'phase' and value not in ('advance', 'purchase', 'return'):
+        raise Denied('Choose the authorized payment step')
+    if field == 'stage' and value not in ('advance', 'settlement'):
+        raise Denied('Choose the advance or settlement journal')
+    return regional_text(value, 500 if field=='note' else 160)
+
+
 def workflow_request(store, principal, request, fields, value, writes):
     operation = request['operation']
     exact(request,('resource','operation',*fields))
@@ -717,6 +782,16 @@ def dispatch(store, principal, request):
                 raise
             raise web.HTTPConflict(text=error.diag.message_primary) from error
         if operation in ('barter-dispatch', 'barter-receive', 'barter-post'):
+            notify(store, principal)
+        return result
+    if operation in AGENCY_FIELDS:
+        try:
+            result = workflow_request(store, principal, request, AGENCY_FIELDS[operation], agency_value, AGENCY_WRITES)
+        except psycopg.Error as error:
+            if error.sqlstate != 'WM409':
+                raise
+            raise web.HTTPConflict(text=error.diag.message_primary) from error
+        if operation in ('agency-release', 'agency-receive', 'agency-post'):
             notify(store, principal)
         return result
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:

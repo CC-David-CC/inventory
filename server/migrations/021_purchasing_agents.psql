@@ -1,0 +1,707 @@
+BEGIN;
+
+CREATE TABLE webos_inventory.agency_mission (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_teams.business,
+    principal text NOT NULL REFERENCES webos_identity.subject,
+    agent text NOT NULL REFERENCES webos_identity.subject,
+    supplier text NOT NULL REFERENCES webos_identity.subject,
+    agreement bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    contract text NOT NULL,
+    document text NOT NULL,
+    pdf text NOT NULL REFERENCES webos_files.content,
+    filename text NOT NULL,
+    title text NOT NULL,
+    market text NOT NULL,
+    stockroom uuid NOT NULL,
+    basis bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    product text NOT NULL,
+    location text NOT NULL,
+    sku text NOT NULL,
+    product_name text NOT NULL,
+    unit text NOT NULL,
+    expiry boolean NOT NULL,
+    quantity bigint NOT NULL CHECK(quantity>0),
+    advance bigint NOT NULL CHECK(advance>0),
+    purchase_cap bigint NOT NULL CHECK(purchase_cap>0),
+    commission bigint NOT NULL CHECK(commission>=0),
+    fee_cap bigint NOT NULL CHECK(fee_cap>=0),
+    digest text NOT NULL,
+    request jsonb NOT NULL,
+    offered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    FOREIGN KEY(principal,stockroom) REFERENCES webos_files.item,
+    CHECK(principal<>agent AND agent<>supplier AND principal<>supplier)
+);
+CREATE INDEX agency_mission_principal ON webos_inventory.agency_mission(principal,offered_at DESC);
+CREATE INDEX agency_mission_agent ON webos_inventory.agency_mission(agent,offered_at DESC);
+CREATE INDEX agency_mission_supplier ON webos_inventory.agency_mission(supplier,offered_at DESC);
+
+CREATE TABLE webos_inventory.agency_party (
+    mission uuid NOT NULL REFERENCES webos_inventory.agency_mission,
+    side text NOT NULL CHECK(side IN ('agent','supplier')),
+    company uuid NOT NULL REFERENCES webos_teams.business,
+    name text NOT NULL,
+    stockroom uuid,
+    basis bigint REFERENCES webos_exchange.file_revision,
+    product text,
+    location text,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(mission,side), UNIQUE(mission,company),
+    CHECK ((side='agent' AND stockroom IS NULL AND basis IS NULL AND product IS NULL AND location IS NULL) OR
+           (side='supplier' AND stockroom IS NOT NULL AND basis IS NOT NULL AND product IS NOT NULL AND location IS NOT NULL))
+);
+CREATE TABLE webos_inventory.agency_transfer (
+    mission uuid NOT NULL REFERENCES webos_inventory.agency_mission,
+    phase text NOT NULL CHECK(phase IN ('advance','purchase','return')),
+    operation bigint UNIQUE NOT NULL REFERENCES webos_ledger.operations,
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(mission,phase)
+);
+CREATE TABLE webos_inventory.agency_expense (
+    mission uuid PRIMARY KEY REFERENCES webos_inventory.agency_mission,
+    revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    item uuid NOT NULL,
+    expense text NOT NULL,
+    proof text UNIQUE NOT NULL REFERENCES webos_files.content,
+    amount bigint NOT NULL CHECK(amount>0),
+    day date NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_inventory.agency_delivery (
+    mission uuid PRIMARY KEY REFERENCES webos_inventory.agency_expense,
+    edition bigint UNIQUE NOT NULL REFERENCES webos_exchange.file_revision,
+    lots jsonb NOT NULL,
+    signed_at timestamptz NOT NULL
+);
+CREATE TABLE webos_inventory.agency_receipt (
+    mission uuid PRIMARY KEY REFERENCES webos_inventory.agency_delivery,
+    edition bigint UNIQUE NOT NULL REFERENCES webos_exchange.file_revision,
+    note text NOT NULL,
+    signed_at timestamptz NOT NULL
+);
+CREATE TABLE webos_inventory.agency_accounts (
+    mission uuid PRIMARY KEY REFERENCES webos_inventory.agency_mission,
+    item uuid NOT NULL,
+    basis bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    book text NOT NULL,
+    mapping jsonb NOT NULL
+);
+CREATE TABLE webos_inventory.agency_posting (
+    mission uuid REFERENCES webos_inventory.agency_accounts,
+    stage text CHECK(stage IN ('advance','settlement')),
+    journal jsonb NOT NULL,
+    edition bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    PRIMARY KEY(mission,stage)
+);
+ALTER TABLE webos_inventory.agency_mission ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.agency_party ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.agency_transfer ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.agency_expense ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.agency_delivery ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.agency_receipt ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.agency_accounts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.agency_posting ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_inventory.agency_actor(op text) RETURNS text LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(op);
+BEGIN
+    IF NOT EXISTS(SELECT FROM unnest(ARRAY['contracts','inventory','expenses','accounting']) app
+        WHERE webos_files.app_available_to(app,who)) THEN
+        RAISE EXCEPTION 'Sign in for purchasing advances' USING ERRCODE='42501'; END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_role(m webos_inventory.agency_mission,who text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE
+       WHEN who=m.principal AND webos_inventory.replenish_buyer(m.business,who) THEN 'principal'
+       WHEN who=m.agent AND webos_business.allowed(m.business,m.business,who,'work')
+         AND NOT EXISTS(SELECT FROM webos_inventory.agency_party p WHERE (p.mission,p.side)=(m.id,'agent')
+                         AND NOT webos_inventory.replenish_buyer(p.company,who)) THEN 'agent'
+       WHEN who=m.supplier AND webos_inventory.replenish_supplier(m.business,who)
+         AND NOT EXISTS(SELECT FROM webos_inventory.agency_party p WHERE (p.mission,p.side)=(m.id,'supplier')
+                         AND NOT webos_inventory.replenish_buyer(p.company,who)) THEN 'supplier'
+    END
+$$;
+
+CREATE FUNCTION webos_inventory.agency_access(wanted uuid,who text,required text DEFAULT NULL)
+RETURNS webos_inventory.agency_mission LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE m webos_inventory.agency_mission; duty text;
+BEGIN
+    SELECT * INTO m FROM webos_inventory.agency_mission WHERE id=wanted;
+    duty:=webos_inventory.agency_role(m,who);
+    IF duty IS NULL OR (required IS NOT NULL AND duty<>required) THEN
+        RAISE EXCEPTION 'This purchasing authorization is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN m;
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_reference(wanted uuid,phase text DEFAULT NULL) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT 'Market purchase '||wanted::text||coalesce(' '||phase,'')
+$$;
+
+CREATE VIEW webos_inventory.agency_payments AS
+SELECT x.*,o.reference,o.amount,o.transfer_fee,o.created_at
+    FROM webos_inventory.agency_transfer x JOIN webos_ledger.operations o ON o.seq=x.operation;
+
+CREATE FUNCTION webos_inventory.agency_cash(wanted uuid) RETURNS bigint
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(sum(CASE x.phase WHEN 'advance' THEN x.amount ELSE -x.amount-x.transfer_fee END),0)::bigint
+        - CASE WHEN EXISTS(SELECT FROM webos_inventory.agency_receipt r WHERE r.mission=wanted) THEN m.commission ELSE 0 END
+    FROM webos_inventory.agency_mission m LEFT JOIN webos_inventory.agency_payments x ON x.mission=m.id
+    WHERE m.id=wanted GROUP BY m.id
+$$;
+
+CREATE FUNCTION webos_inventory.agency_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('read');
+BEGIN
+    RETURN jsonb_build_object('businesses',webos_inventory.regional_businesses(who),'missions',
+        (SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.offered_at DESC,r.id),'[]') FROM (
+           SELECT m.id,m.title,m.market,m.offered_at FROM webos_inventory.agency_mission m
+           WHERE webos_inventory.agency_role(m,who) IS NOT NULL ORDER BY m.offered_at DESC,m.id LIMIT 100) r));
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('read'); m webos_inventory.agency_mission; duty text;
+    a webos_inventory.agency_party; s webos_inventory.agency_party; e webos_inventory.agency_expense;
+    d webos_inventory.agency_delivery; r webos_inventory.agency_receipt; held bigint; fee bigint; next_stage text; due bigint; recipient uuid;
+BEGIN
+    m:=webos_inventory.agency_access(wanted,who);
+    duty:=webos_inventory.agency_role(m,who);
+    SELECT * INTO a FROM webos_inventory.agency_party WHERE (mission,side)=(wanted,'agent');
+    SELECT * INTO s FROM webos_inventory.agency_party WHERE (mission,side)=(wanted,'supplier');
+    SELECT * INTO e FROM webos_inventory.agency_expense WHERE mission=wanted;
+    SELECT * INTO d FROM webos_inventory.agency_delivery WHERE mission=wanted;
+    SELECT * INTO r FROM webos_inventory.agency_receipt WHERE mission=wanted;
+    held:=webos_inventory.agency_cash(wanted);
+    fee:=webos_ledger.transfer_price();
+    IF duty='principal' AND a.company IS NOT NULL AND s.company IS NOT NULL
+       AND NOT EXISTS(SELECT FROM webos_inventory.agency_transfer WHERE (mission,phase)=(wanted,'advance')) THEN
+        next_stage:='advance'; due:=m.advance; recipient:=a.company;
+    ELSIF duty='agent' AND e.amount IS NOT NULL AND NOT EXISTS(SELECT FROM webos_inventory.agency_transfer WHERE (mission,phase)=(wanted,'purchase')) THEN
+        next_stage:='purchase'; due:=e.amount; recipient:=s.company;
+    ELSIF duty='agent' AND r.edition IS NOT NULL AND held>fee AND fee<=m.fee_cap
+       AND NOT EXISTS(SELECT FROM webos_inventory.agency_transfer WHERE (mission,phase)=(wanted,'return')) THEN
+        next_stage:='return'; due:=held-fee; recipient:=m.business;
+    END IF;
+    RETURN jsonb_build_object('id',m.id,'role',duty,'title',m.title,'reference',webos_inventory.agency_reference(m.id),
+       'market',m.market,'principalBusiness',m.business,'agentBusiness',a.company,'supplierBusiness',s.company,
+       'principal',webos_business.wallet_name('party:'||m.business),'agent',coalesce(a.name,webos_business.wallet_name(m.agent)),
+       'supplier',coalesce(s.name,webos_business.wallet_name(m.supplier)),'agentSigned',a.signed_at,'supplierSigned',s.signed_at,
+       'agreement',(SELECT token FROM webos_exchange.revision_info WHERE revision=m.agreement),
+       'pdf',m.pdf,'digest',m.digest,'sku',m.sku,'product',m.product_name,'unit',m.unit,'quantity',m.quantity/1000.0,
+       'advance',CASE WHEN duty<>'supplier' THEN m.advance END,'purchaseCap',m.purchase_cap,
+       'commission',CASE WHEN duty<>'supplier' THEN m.commission END,'feeCap',CASE WHEN duty<>'supplier' THEN m.fee_cap END,
+       'cashHeld',CASE WHEN duty<>'supplier' THEN held END,
+       'commissionEarned',CASE WHEN duty<>'supplier' AND r.edition IS NOT NULL THEN m.commission END,
+       'expense',CASE WHEN e.amount IS NOT NULL THEN jsonb_build_object('amount',e.amount,'day',e.day,'digest',e.proof,
+           'revision',(SELECT token FROM webos_exchange.revision_info WHERE revision=e.revision)) END,
+       'released',CASE WHEN d.edition IS NOT NULL THEN jsonb_build_object('stock',(SELECT token FROM webos_exchange.revision_info WHERE revision=d.edition),
+           'at',d.signed_at,'lots',d.lots) END,
+       'receipt',CASE WHEN r.edition IS NOT NULL THEN jsonb_build_object('stock',(SELECT token FROM webos_exchange.revision_info WHERE revision=r.edition),
+           'at',r.signed_at,'note',r.note) END,
+       'payments',(SELECT coalesce(jsonb_object_agg(x.phase,jsonb_build_object('reference',x.reference,'principal',x.amount,
+           'fee',CASE WHEN duty='principal' OR (duty='agent' AND x.phase<>'advance') THEN x.transfer_fee END)),'{}')
+           FROM webos_inventory.agency_payments x WHERE x.mission=wanted AND (duty<>'supplier' OR x.phase='purchase')),
+       'feeTotal',CASE WHEN duty='principal' THEN (SELECT coalesce(sum(x.transfer_fee),0) FROM webos_inventory.agency_payments x WHERE x.mission=wanted) END,
+       'nextPayment',CASE WHEN next_stage IS NOT NULL AND (next_stage='advance' OR fee<=m.fee_cap) THEN jsonb_build_object(
+          'stage',next_stage,'amount',due,'fee',fee,'recipient','party:'||recipient,'purpose',webos_inventory.agency_reference(wanted,next_stage)) END,
+       'ledger',(SELECT i.token FROM webos_inventory.agency_accounts x JOIN webos_exchange.revision_info i ON i.revision=x.basis WHERE x.mission=wanted AND duty='principal'),
+       'posted',(SELECT coalesce(jsonb_object_agg(x.stage,i.token),'{}') FROM webos_inventory.agency_posting x
+          JOIN webos_exchange.revision_info i ON i.revision=x.edition WHERE x.mission=wanted AND duty='principal'));
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_options(team uuid,project_id uuid,expected text,stockroom uuid,stock_revision text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('read'); f webos_files.current_app_project; s webos_files.current_app_project;
+BEGIN
+    IF NOT webos_inventory.replenish_buyer(team,who) THEN RAISE EXCEPTION 'Choose your principal business' USING ERRCODE='42501'; END IF;
+    f:=webos_inventory.wholesale_source(who,team,project_id,expected,'contracts/1-json-1');
+    s:=webos_inventory.wholesale_source(who,team,stockroom,stock_revision,'inventory/1-json-1');
+    RETURN jsonb_build_object(
+       'contracts',(SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.title,c.name),'[]') FROM webos_inventory.regional_contracts(f) c
+            WHERE c.currency='XCC' AND mod(c.amount,100)=0),
+       'stock',(SELECT coalesce(jsonb_agg(to_jsonb(p) ORDER BY p.location_name,p.name),'[]') FROM webos_inventory.market_stock(s) p),
+       'agents',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+         FROM webos_identity.account a WHERE a.subject<>who AND NOT a.disabled AND webos_business.allowed(team,team,a.subject,'work')
+            AND webos_files.app_available_to('contracts',a.subject) AND webos_files.app_available_to('expenses',a.subject)),
+       'suppliers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+         FROM webos_identity.account a WHERE a.subject<>who AND webos_inventory.replenish_supplier(team,a.subject)
+            AND webos_files.app_available_to('contracts',a.subject) AND webos_files.app_available_to('inventory',a.subject)));
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_offer(wanted uuid,team uuid,project_id uuid,expected text,stock_id uuid,
+    stock_revision text,terms_value jsonb) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('replace'); buyer_id text:=terms_value->>'agent'; supplier_id text:=terms_value->>'supplier';
+    f webos_files.current_app_project; s webos_files.current_app_project; prior webos_inventory.agency_mission; choice record; item record;
+    req jsonb:=jsonb_build_array(team,project_id,expected,stock_id,stock_revision,terms_value);
+    cap bigint:=(terms_value->>'purchaseCap')::bigint; allowance bigint:=(terms_value->>'feeCap')::bigint;
+    reward bigint:=(terms_value->>'commission')::bigint; qty bigint; origin bigint; basis bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_inventory.replenish_buyer(team,who) THEN RAISE EXCEPTION 'Sign for your principal business' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_inventory.agency_mission WHERE id=wanted;
+    IF FOUND THEN
+        IF prior.principal<>who OR prior.request IS DISTINCT FROM req THEN
+            RAISE EXCEPTION 'The reference already identifies different purchasing terms' USING ERRCODE='WM409'; END IF;
+        RETURN webos_inventory.agency_details(wanted);
+    END IF;
+    IF buyer_id IN (who,supplier_id) OR supplier_id=who OR NOT webos_business.allowed(team,team,buyer_id,'work')
+       OR NOT webos_inventory.replenish_supplier(team,supplier_id) OR NOT webos_files.app_available_to('expenses',buyer_id)
+       OR NOT webos_files.app_available_to('inventory',supplier_id) OR NOT webos_files.app_available_to('contracts',supplier_id)
+       OR NOT webos_files.app_available_to('contracts',buyer_id) THEN
+        RAISE EXCEPTION 'Choose your appointed buyer and a separate authorized supplier' USING ERRCODE='42501'; END IF;
+    f:=webos_inventory.wholesale_source(who,team,project_id,expected,'contracts/1-json-1');
+    s:=webos_inventory.wholesale_source(who,team,stock_id,stock_revision,'inventory/1-json-1');
+    SELECT * INTO choice FROM webos_inventory.regional_contracts(f) c
+        WHERE (c.contract,c.document,c.digest)=(terms_value->>'contract',terms_value->>'document',terms_value->>'pdf');
+    IF NOT FOUND OR choice.currency<>'XCC' OR mod(choice.amount,100)<>0 OR cap+reward+allowance*2>choice.amount/100 THEN
+        RAISE EXCEPTION 'Use an agreement in regular CC that covers the purchase, commission and both delegated fees' USING ERRCODE='WM409'; END IF;
+    SELECT * INTO item FROM webos_inventory.market_stock(s) x
+        WHERE (x.product,x.location)=(terms_value->>'product',terms_value->>'location');
+    IF NOT FOUND OR webos_inventory.read_native(s.subject,s.id,s.ordinal)#>>'{backup,data,settings,currency}' IS DISTINCT FROM 'XCC' THEN
+        RAISE EXCEPTION 'Use the original Inventory item in a regular CC stockroom' USING ERRCODE='WM409'; END IF;
+    qty:=webos_inventory.units(terms_value->'quantity',item.unit='each');
+    PERFORM webos_teams.bind_app_project(team,f.id,expected,'contracts/1-json-1');
+    PERFORM webos_teams.bind_app_project(team,s.id,stock_revision,'inventory/1-json-1');
+    origin:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    basis:=webos_exchange.reference(s.subject,s.id,s.ordinal);
+    INSERT INTO webos_inventory.agency_mission(id,business,principal,agent,supplier,agreement,contract,document,pdf,filename,title,
+        market,stockroom,basis,product,location,sku,product_name,unit,expiry,quantity,advance,purchase_cap,commission,fee_cap,digest,request)
+      VALUES(wanted,team,who,buyer_id,supplier_id,origin,choice.contract,choice.document,choice.digest,choice.name,choice.title,
+        terms_value->>'market',s.id,basis,item.product,item.location,item.sku,item.name,item.unit,item.expiry,qty,choice.amount/100,
+        cap,reward,allowance,encode(sha256(convert_to(jsonb_build_array(wanted,origin,basis,req)::text,'UTF8')),'hex'),req);
+    RETURN webos_inventory.agency_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_pdf(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('read'); m webos_inventory.agency_mission;
+BEGIN
+    m:=webos_inventory.agency_access(wanted,who);
+    IF who=m.supplier THEN RAISE EXCEPTION 'The principal and agent keep the full mandate' USING ERRCODE='42501'; END IF;
+    RETURN (SELECT jsonb_build_object('name',m.filename,'sha256',m.pdf,'data',encode(c.bytes,'base64'))
+        FROM webos_files.content c WHERE c.digest=m.pdf);
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_sign_agent(wanted uuid,team uuid,proof text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('replace'); m webos_inventory.agency_mission; prior uuid;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    m:=webos_inventory.agency_access(wanted,who,'agent');
+    IF team=m.business OR NOT webos_business.owns(team,who) OR NOT webos_inventory.replenish_buyer(team,who)
+       OR EXISTS(SELECT FROM webos_inventory.agency_party p WHERE (p.mission,p.side,p.company)=(wanted,'supplier',team)) THEN
+        RAISE EXCEPTION 'Choose your independent agent organization and regular wallet' USING ERRCODE='42501'; END IF;
+    IF proof IS DISTINCT FROM m.digest THEN RAISE EXCEPTION 'Review the exact written authorization' USING ERRCODE='WM409'; END IF;
+    SELECT company INTO prior FROM webos_inventory.agency_party WHERE (mission,side)=(wanted,'agent');
+    IF prior IS NULL THEN
+        INSERT INTO webos_inventory.agency_party(mission,side,company,name)
+            VALUES(wanted,'agent',team,webos_business.wallet_name('party:'||team));
+    ELSIF prior<>team THEN RAISE EXCEPTION 'Use the original agent wallet' USING ERRCODE='WM409'; END IF;
+    RETURN webos_inventory.agency_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_supplier_stock(m webos_inventory.agency_mission,f webos_files.current_app_project) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.location_name,r.name),'[]')
+    FROM webos_inventory.market_stock(f) r WHERE (r.sku,r.unit,r.expiry)=(m.sku,m.unit,m.expiry) AND r.held*1000>=m.quantity
+       AND webos_inventory.read_native(f.subject,f.id,f.ordinal)#>>'{backup,data,settings,currency}'='XCC'
+$$;
+
+CREATE FUNCTION webos_inventory.agency_supplier_options(wanted uuid,team uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('read'); m webos_inventory.agency_mission;
+BEGIN
+    m:=webos_inventory.agency_access(wanted,who,'supplier');
+    IF team=m.business OR NOT webos_business.owns(team,who) OR NOT webos_inventory.replenish_buyer(team,who) THEN
+        RAISE EXCEPTION 'Choose the independent supplying business you manage' USING ERRCODE='42501'; END IF;
+    RETURN webos_inventory.agency_supplier_stock(m,webos_inventory.wholesale_source(who,team,project_id,expected,'inventory/1-json-1'));
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_sign_supplier(wanted uuid,team uuid,project_id uuid,expected text,product_id text,
+    location_id text,proof text) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('replace'); m webos_inventory.agency_mission;
+    f webos_files.current_app_project; prior webos_inventory.agency_party;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    m:=webos_inventory.agency_access(wanted,who,'supplier');
+    IF team=m.business OR NOT webos_business.owns(team,who) OR NOT webos_inventory.replenish_buyer(team,who)
+       OR EXISTS(SELECT FROM webos_inventory.agency_party p WHERE (p.mission,p.side,p.company)=(wanted,'agent',team)) THEN
+        RAISE EXCEPTION 'Choose your separate supplying organization' USING ERRCODE='42501'; END IF;
+    IF proof IS DISTINCT FROM m.digest THEN RAISE EXCEPTION 'Review the offered item, quantity and purchase ceiling' USING ERRCODE='WM409'; END IF;
+    SELECT * INTO prior FROM webos_inventory.agency_party WHERE (mission,side)=(wanted,'supplier');
+    IF FOUND THEN
+        IF (prior.company,prior.stockroom,prior.product,prior.location,
+            (SELECT token FROM webos_exchange.revision_info WHERE revision=prior.basis))
+           IS DISTINCT FROM (team,project_id,product_id,location_id,expected) THEN
+            RAISE EXCEPTION 'Keep the original supplier stockroom and wallet' USING ERRCODE='WM409'; END IF;
+    ELSE
+        f:=webos_inventory.wholesale_source(who,team,project_id,expected,'inventory/1-json-1');
+        IF NOT EXISTS(SELECT FROM jsonb_array_elements(webos_inventory.agency_supplier_stock(m,f)) s
+            WHERE (s->>'product',s->>'location')=(product_id,location_id)) THEN
+            RAISE EXCEPTION 'Use matching stock and enough of the authorized SKU at the remote market' USING ERRCODE='WM409'; END IF;
+        PERFORM webos_teams.bind_app_project(team,f.id,expected,'inventory/1-json-1');
+        INSERT INTO webos_inventory.agency_party VALUES(wanted,'supplier',team,webos_business.wallet_name('party:'||team),f.id,
+            webos_exchange.reference(f.subject,f.id,f.ordinal),product_id,location_id,clock_timestamp());
+    END IF;
+    RETURN webos_inventory.agency_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_expense_rows(m webos_inventory.agency_mission,f webos_files.current_app_project)
+RETURNS TABLE(expense text,vendor text,amount bigint,digest text,day date)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT e.body->>'id',e.body->>'merchant',webos_expense.minor_units(e.body->'amount','XCC')/100,r.digest,
+        (e.body->>'date')::date
+    FROM webos_expense.live_expenses(webos_expense.read_native(f.subject,f.id,f.ordinal)) e
+    JOIN webos_expense.receipt r ON (r.subject,r.item,r.path)=(f.subject,f.id,e.body->>'receiptPath')
+    JOIN webos_expense.receipt_period p ON (p.subject,p.item,p.path)=(r.subject,r.item,r.path)
+    JOIN webos_inventory.agency_party supplier ON (supplier.mission,supplier.side)=(m.id,'supplier')
+    JOIN webos_inventory.agency_payments a ON (a.mission,a.phase)=(m.id,'advance')
+    WHERE (e.body->>'currency',e.body->>'merchant')=('XCC',supplier.name)
+      AND coalesce(e.body->>'deletedAt','')='' AND strpos(e.body->>'notes',webos_inventory.agency_reference(m.id))>0
+      AND p.since<=f.ordinal AND (p.until IS NULL OR f.ordinal<p.until)
+      AND webos_expense.minor_units(e.body->'amount','XCC') BETWEEN 100 AND m.purchase_cap*100
+      AND mod(webos_expense.minor_units(e.body->'amount','XCC'),100)=0
+      AND (e.body->>'date')::date BETWEEN (to_timestamp(a.created_at) AT TIME ZONE 'UTC')::date
+          AND (statement_timestamp() AT TIME ZONE 'UTC')::date
+$$;
+
+CREATE FUNCTION webos_inventory.agency_expense_options(wanted uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('read'); m webos_inventory.agency_mission; team uuid;
+BEGIN
+    m:=webos_inventory.agency_access(wanted,who,'agent');
+    SELECT company INTO team FROM webos_inventory.agency_party WHERE (mission,side)=(wanted,'agent');
+    IF team IS NULL THEN RAISE EXCEPTION 'Sign the agent authorization first' USING ERRCODE='WM409'; END IF;
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.day,x.expense),'[]') FROM webos_inventory.agency_expense_rows(
+        m,webos_inventory.wholesale_source(who,team,project_id,expected,'expenses/1-json-1')) x);
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_attach_expense(wanted uuid,project_id uuid,expected text,entry text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('replace'); m webos_inventory.agency_mission; team uuid;
+    prior webos_inventory.agency_expense; f webos_files.current_app_project; source record;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    m:=webos_inventory.agency_access(wanted,who,'agent');
+    SELECT * INTO prior FROM webos_inventory.agency_expense WHERE mission=wanted;
+    IF FOUND THEN
+        IF (prior.item,prior.expense,(SELECT token FROM webos_exchange.revision_info WHERE revision=prior.revision))
+            IS DISTINCT FROM (project_id,entry,expected) THEN
+            RAISE EXCEPTION 'This purchase already has its original expense proof' USING ERRCODE='WM409'; END IF;
+        RETURN webos_inventory.agency_details(wanted);
+    END IF;
+    SELECT company INTO team FROM webos_inventory.agency_party WHERE (mission,side)=(wanted,'agent');
+    IF team IS NULL THEN RAISE EXCEPTION 'Sign the agent authorization first' USING ERRCODE='WM409'; END IF;
+    f:=webos_inventory.wholesale_source(who,team,project_id,expected,'expenses/1-json-1');
+    SELECT * INTO source FROM webos_inventory.agency_expense_rows(m,f) x WHERE x.expense=entry;
+    IF NOT FOUND OR EXISTS(SELECT FROM webos_inventory.agency_expense e WHERE e.proof=source.digest) THEN
+        RAISE EXCEPTION 'Use an original receipt for this supplier, purchasing reference, authorized amount and date' USING ERRCODE='WM409'; END IF;
+    PERFORM webos_teams.bind_app_project(team,f.id,expected,'expenses/1-json-1');
+    INSERT INTO webos_inventory.agency_expense(mission,revision,item,expense,proof,amount,day)
+        VALUES(wanted,webos_exchange.reference(f.subject,f.id,f.ordinal),f.id,entry,source.digest,source.amount,source.day);
+    RETURN webos_inventory.agency_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_expense_original(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE m webos_inventory.agency_mission; key text;
+BEGIN
+    m:=webos_inventory.agency_access(wanted,webos_inventory.agency_actor('read'));
+    SELECT proof INTO key FROM webos_inventory.agency_expense WHERE mission=wanted;
+    IF key IS NULL THEN RAISE EXCEPTION 'The agent has no signed supplier proof yet' USING ERRCODE='WM409'; END IF;
+    RETURN (SELECT jsonb_build_object('name','Supplier receipt '||wanted||CASE
+           WHEN substring(c.bytes FOR 5)=convert_to('%PDF-','UTF8') THEN '.pdf' ELSE '.bin' END,
+        'sha256',c.digest,'data',encode(c.bytes,'base64')) FROM webos_files.content c WHERE c.digest=key);
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_record(wanted uuid,phase_value text,reference_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('replace'); m webos_inventory.agency_mission;
+    a webos_inventory.agency_party; s webos_inventory.agency_party; previous webos_inventory.agency_payments;
+    e webos_inventory.agency_expense; r webos_inventory.agency_receipt; op webos_ledger.operations;
+    requires text; minimum timestamptz; payer uuid; payee uuid; target bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    requires:=CASE phase_value WHEN 'advance' THEN 'principal' ELSE 'agent' END;
+    m:=webos_inventory.agency_access(wanted,who,requires);
+    SELECT * INTO previous FROM webos_inventory.agency_payments WHERE (mission,phase)=(wanted,phase_value);
+    IF FOUND THEN
+        IF previous.reference IS DISTINCT FROM reference_value THEN
+            RAISE EXCEPTION 'Keep the original signed Ledger reference for this step' USING ERRCODE='WM409'; END IF;
+        RETURN webos_inventory.agency_details(wanted);
+    END IF;
+    SELECT * INTO a FROM webos_inventory.agency_party WHERE (mission,side)=(wanted,'agent');
+    SELECT * INTO s FROM webos_inventory.agency_party WHERE (mission,side)=(wanted,'supplier');
+    IF a.company IS NULL OR s.company IS NULL THEN RAISE EXCEPTION 'All parties must sign before funding' USING ERRCODE='WM409'; END IF;
+    CASE phase_value
+      WHEN 'advance' THEN
+        payer:=m.business; payee:=a.company; target:=m.advance; minimum:=greatest(a.signed_at,s.signed_at);
+      WHEN 'purchase' THEN
+        SELECT * INTO e FROM webos_inventory.agency_expense WHERE mission=wanted;
+        payer:=a.company; payee:=s.company; target:=e.amount; minimum:=e.signed_at;
+      WHEN 'return' THEN
+        SELECT * INTO r FROM webos_inventory.agency_receipt WHERE mission=wanted;
+        payer:=a.company; payee:=m.business; target:=webos_inventory.agency_cash(wanted); minimum:=r.signed_at;
+      ELSE RAISE EXCEPTION 'Choose the authorized payment step' USING ERRCODE='22023';
+    END CASE;
+    IF minimum IS NULL OR coalesce(target,0)<=0 THEN
+        RAISE EXCEPTION 'Finish the signed evidence for this payment before matching it' USING ERRCODE='WM409'; END IF;
+    SELECT o.* INTO op FROM webos_ledger.operations o JOIN webos_business.transfer_signature sig ON sig.operation=o.seq
+       WHERE (o.reference,o.subject,o.kind,o.status,sig.signer,sig.purpose)=
+            (reference_value,'party:'||payer,'transfer','posted',who,webos_inventory.agency_reference(wanted,phase_value))
+       AND o.created_at>=floor(extract(epoch FROM minimum))
+       AND (CASE phase_value WHEN 'return' THEN o.amount+o.transfer_fee ELSE o.amount END)=target
+       AND (phase_value='advance' OR o.transfer_fee<=m.fee_cap)
+       AND o.amount::numeric+o.transfer_fee<=90071992547409
+       AND EXISTS(SELECT FROM webos_ledger.movements x WHERE (x.operation,x.source,x.destination,x.amount)=
+              (o.seq,'regular:party:'||payer,'regular:party:'||payee,o.amount))
+       AND (o.transfer_fee=0 OR EXISTS(SELECT FROM webos_ledger.movements x WHERE (x.operation,x.source,x.destination,x.amount)=
+              (o.seq,'regular:party:'||payer,'treasury',o.transfer_fee)));
+    IF NOT FOUND OR EXISTS(SELECT FROM webos_inventory.agency_transfer x WHERE x.operation=op.seq) THEN
+        RAISE EXCEPTION 'Use the posted transfer you signed for this exact payer, recipient, purpose, principal and fee' USING ERRCODE='WM409'; END IF;
+    INSERT INTO webos_inventory.agency_transfer(mission,phase,operation,actor) VALUES(wanted,phase_value,op.seq,who);
+    RETURN webos_inventory.agency_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_stock_movement(m webos_inventory.agency_mission,s webos_inventory.agency_party,
+    receiving boolean,lots_value jsonb,paid_amount bigint,stamp timestamptz) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE f webos_files.current_app_project; doc jsonb; entry record; loc jsonb; revised jsonb; date_lots jsonb:=lots_value;
+    who text:=CASE WHEN receiving THEN m.principal ELSE m.supplier END;
+    team uuid:=CASE WHEN receiving THEN m.business ELSE s.company END;
+    item uuid:=CASE WHEN receiving THEN m.stockroom ELSE s.stockroom END;
+    product_key text:=CASE WHEN receiving THEN m.product ELSE s.product END;
+    location_key text:=CASE WHEN receiving THEN m.location ELSE s.location END;
+    phase text:=CASE WHEN receiving THEN 'receipt' ELSE 'release' END;
+    qty numeric:=m.quantity/1000.0; delta numeric:=CASE WHEN receiving THEN qty ELSE -qty END;
+    at_ms bigint:=floor(extract(epoch FROM stamp)*1000)::bigint; zone text;
+BEGIN
+    f:=webos_inventory.wholesale_source(who,team,item,NULL,'inventory/1-json-1');
+    doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+    SELECT x.value,x.n INTO entry FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY x(value,n)
+      WHERE x.value->>'id'=product_key AND x.value->'archived' IS DISTINCT FROM 'true' AND x.value->>'kit' IS DISTINCT FROM 'sell';
+    SELECT x INTO loc FROM jsonb_array_elements(doc#>'{backup,data,locations}') x WHERE x->>'id'=location_key;
+    IF entry.value IS NULL OR loc IS NULL OR (entry.value->>'sku',entry.value->>'unit',
+        coalesce((entry.value->>'trackExpiry')::boolean,false),doc#>>'{backup,data,settings,currency}')
+        IS DISTINCT FROM (m.sku,m.unit,m.expiry,'XCC') THEN
+        RAISE EXCEPTION 'Keep the original SKU, units, location and regular CC stockroom' USING ERRCODE='WM409'; END IF;
+    IF NOT receiving THEN
+        IF coalesce((entry.value->'stock'->>location_key)::numeric,0)<qty THEN
+            RAISE EXCEPTION 'The supplier no longer holds the authorized quantity' USING ERRCODE='WM409'; END IF;
+        IF m.expiry THEN
+            date_lots:=webos_inventory.branch_transfer_take_lots(entry.value,location_key,qty);
+            IF (SELECT sum((l->>'qty')::numeric) FROM jsonb_array_elements(date_lots) l) IS DISTINCT FROM qty THEN
+                RAISE EXCEPTION 'The saved dated lots cannot fill the authorization' USING ERRCODE='WM409'; END IF;
+        END IF;
+    END IF;
+    revised:=webos_inventory.apply_movement(entry.value,location_key,delta,at_ms);
+    IF receiving THEN
+        IF m.expiry THEN revised:=jsonb_set(revised,ARRAY['lots',location_key],
+            webos_inventory.branch_transfer_put_lots(entry.value,date_lots,location_key)); END IF;
+        IF (revised->>'quantity')::numeric>0 THEN
+            revised:=jsonb_set(revised,'{cost}',to_jsonb(round((coalesce((entry.value->>'cost')::numeric,0)*
+                (entry.value->>'quantity')::numeric+paid_amount)/(revised->>'quantity')::numeric,2)));
+        END IF;
+    END IF;
+    zone:=coalesce(nullif(loc->>'timeZone',''),'UTC');
+    doc:=jsonb_set(doc,ARRAY['backup','data','products',(entry.n-1)::text],revised);
+    doc:=jsonb_set(doc,'{backup,data,activity}',jsonb_build_array(jsonb_build_object(
+        'id','agency-'||phase||'-'||m.id,'kind','purchasing-agent','at',at_ms,'productId',product_key,
+        'name',m.product_name,'quantity',revised->'quantity','unit',m.unit,'delta',delta,'locationId',location_key,
+        'locationName',loc->>'name','timeZone',zone,'localDate',(stamp AT TIME ZONE zone)::date,'purchaseMission',m.id,
+        'purchasePhase',phase,'priceCC',paid_amount,'note',webos_inventory.agency_reference(m.id)))
+        ||(doc#>'{backup,data,activity}'));
+    RETURN jsonb_build_object('edition',webos_inventory.production_stock_edition(f,doc,who,stamp),'lots',date_lots);
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_release(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('replace'); m webos_inventory.agency_mission;
+    s webos_inventory.agency_party; bought webos_inventory.agency_payments; moved jsonb; stamp timestamptz;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    m:=webos_inventory.agency_access(wanted,who,'supplier');
+    IF NOT EXISTS(SELECT FROM webos_inventory.agency_delivery WHERE mission=wanted) THEN
+        SELECT * INTO bought FROM webos_inventory.agency_payments WHERE (mission,phase)=(wanted,'purchase');
+        IF bought.operation IS NULL THEN RAISE EXCEPTION 'Verify the signed supplier wallet payment before release' USING ERRCODE='WM409'; END IF;
+        SELECT * INTO STRICT s FROM webos_inventory.agency_party WHERE (mission,side)=(wanted,'supplier');
+        stamp:=clock_timestamp();
+        moved:=webos_inventory.agency_stock_movement(m,s,false,'[]',bought.amount,stamp);
+        INSERT INTO webos_inventory.agency_delivery VALUES(wanted,(moved->>'edition')::bigint,moved->'lots',stamp);
+    END IF;
+    RETURN webos_inventory.agency_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_receive(wanted uuid,quantity_value jsonb,observed text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('replace'); m webos_inventory.agency_mission;
+    s webos_inventory.agency_party; d webos_inventory.agency_delivery; e webos_inventory.agency_expense;
+    prior webos_inventory.agency_receipt; moved jsonb; stamp timestamptz;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    m:=webos_inventory.agency_access(wanted,who,'principal');
+    IF webos_inventory.units(quantity_value,m.unit='each') IS DISTINCT FROM m.quantity THEN
+        RAISE EXCEPTION 'Count the complete authorized quantity before accepting the stock and commission' USING ERRCODE='WM409'; END IF;
+    SELECT * INTO prior FROM webos_inventory.agency_receipt WHERE mission=wanted;
+    IF FOUND THEN
+        IF prior.note IS DISTINCT FROM observed THEN RAISE EXCEPTION 'Keep the original signed receiving note' USING ERRCODE='WM409'; END IF;
+    ELSE
+        SELECT * INTO d FROM webos_inventory.agency_delivery WHERE mission=wanted;
+        IF d.edition IS NULL THEN RAISE EXCEPTION 'Obtain the supplier’s signed release first' USING ERRCODE='WM409'; END IF;
+        SELECT * INTO STRICT e FROM webos_inventory.agency_expense WHERE mission=wanted;
+        SELECT * INTO STRICT s FROM webos_inventory.agency_party WHERE (mission,side)=(wanted,'supplier');
+        stamp:=clock_timestamp();
+        moved:=webos_inventory.agency_stock_movement(m,s,true,d.lots,e.amount,stamp);
+        INSERT INTO webos_inventory.agency_receipt VALUES(wanted,(moved->>'edition')::bigint,observed,stamp);
+    END IF;
+    RETURN webos_inventory.agency_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_account_kinds() RETURNS jsonb LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT '{"held":["otherCurrentAsset"],"stock":["otherCurrentAsset"],"wallet":["otherCurrentAsset"],
+        "fee":["expense","otherExpense"],"commission":["expense","otherExpense"]}'::jsonb
+$$;
+
+CREATE FUNCTION webos_inventory.agency_ledger_options(wanted uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('read'); m webos_inventory.agency_mission; f webos_files.current_app_project;
+    kinds jsonb:=webos_inventory.agency_account_kinds();
+BEGIN
+    m:=webos_inventory.agency_access(wanted,who,'principal');
+    f:=webos_inventory.wholesale_source(who,m.business,project_id,expected,'accounting/1-json-1');
+    RETURN jsonb_build_object('kinds',kinds,'books',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.local_id,
+       'name',coalesce(b.profile->>'name',b.local_id),'accounts',(SELECT coalesce(jsonb_agg(jsonb_build_object(
+           'id',r.id,'name',r.fields->>'name','type',r.fields->>'type') ORDER BY r.fields->>'name'),'[]')
+         FROM webos_accounting.record r WHERE (r.book,r.collection)=(b.book,'accounts')
+           AND coalesce((r.fields->>'active')::boolean,true) AND EXISTS(SELECT FROM jsonb_each(kinds) k
+               WHERE k.value ? (r.fields->>'type')))) ORDER BY b.position),'[]')
+       FROM webos_accounting.tender_books(f,'XCC') b));
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_bind(wanted uuid,project_id uuid,expected text,book_id text,account_map jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('replace'); m webos_inventory.agency_mission; p webos_inventory.agency_accounts;
+    f webos_files.current_app_project; book webos_accounting.book;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    m:=webos_inventory.agency_access(wanted,who,'principal');
+    SELECT * INTO p FROM webos_inventory.agency_accounts WHERE mission=wanted;
+    IF FOUND THEN
+        IF (p.item,p.book,p.mapping,(SELECT token FROM webos_exchange.revision_info WHERE revision=p.basis))
+          IS DISTINCT FROM (project_id,book_id,account_map,expected) THEN
+            RAISE EXCEPTION 'Use the original signed Accounting mapping' USING ERRCODE='WM409'; END IF;
+        RETURN webos_inventory.agency_details(wanted);
+    END IF;
+    f:=webos_inventory.wholesale_source(who,m.business,project_id,expected,'accounting/1-json-1');
+    SELECT * INTO book FROM webos_accounting.tender_books(f,'XCC') b WHERE b.local_id=book_id;
+    IF NOT webos_inventory.barter_accounts_ok(book,account_map,webos_inventory.agency_account_kinds()) THEN
+        RAISE EXCEPTION 'Use separate cash, inventory, advance, fee and commission accounts in a CC book' USING ERRCODE='WM409'; END IF;
+    PERFORM webos_teams.bind_app_project(m.business,f.id,expected,'accounting/1-json-1');
+    INSERT INTO webos_inventory.agency_accounts VALUES(wanted,f.id,webos_exchange.reference(f.subject,f.id,f.ordinal),book_id,account_map);
+    RETURN webos_inventory.agency_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_post(wanted uuid,stage_value text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.agency_actor('replace'); m webos_inventory.agency_mission; l webos_inventory.agency_accounts;
+    a webos_inventory.agency_payments; bought webos_inventory.agency_payments; returned webos_inventory.agency_payments;
+    r webos_inventory.agency_receipt; f webos_files.current_app_project; b webos_accounting.book; lines jsonb; j jsonb;
+    paid_date date; posted bigint; memo text:=webos_inventory.agency_reference(wanted);
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    m:=webos_inventory.agency_access(wanted,who,'principal');
+    IF EXISTS(SELECT FROM webos_inventory.agency_posting WHERE (mission,stage)=(wanted,stage_value)) THEN
+        RETURN webos_inventory.agency_details(wanted); END IF;
+    SELECT * INTO l FROM webos_inventory.agency_accounts WHERE mission=wanted;
+    SELECT * INTO a FROM webos_inventory.agency_payments WHERE (mission,phase)=(wanted,'advance');
+    IF l.item IS NULL OR a.operation IS NULL THEN RAISE EXCEPTION 'Match the actual advance and save its Accounting mapping first' USING ERRCODE='WM409'; END IF;
+    f:=webos_inventory.wholesale_source(who,m.business,l.item,NULL,'accounting/1-json-1');
+    SELECT * INTO b FROM webos_accounting.tender_books(f,'XCC') book WHERE book.local_id=l.book;
+    IF NOT webos_inventory.barter_accounts_ok(b,l.mapping,webos_inventory.agency_account_kinds()) THEN
+        RAISE EXCEPTION 'Restore the original chart and currency before posting' USING ERRCODE='WM409'; END IF;
+    IF stage_value='advance' THEN
+        paid_date:=(to_timestamp(a.created_at) AT TIME ZONE 'UTC')::date;
+        lines:=jsonb_build_array(webos_accounting.tender_line(l.mapping->>'held',a.amount*100,'Cash entrusted to agent'),
+            webos_accounting.tender_line(l.mapping->>'wallet',-(a.amount+a.transfer_fee)*100,'Full advance debit'));
+        IF a.transfer_fee>0 THEN lines:=lines||jsonb_build_array(
+            webos_accounting.tender_line(l.mapping->>'fee',a.transfer_fee*100,'Advance sending fee')); END IF;
+        memo:=memo||' · '||a.reference;
+    ELSIF stage_value='settlement' THEN
+        SELECT * INTO r FROM webos_inventory.agency_receipt WHERE mission=wanted;
+        SELECT * INTO bought FROM webos_inventory.agency_payments WHERE (mission,phase)=(wanted,'purchase');
+        SELECT * INTO returned FROM webos_inventory.agency_payments WHERE (mission,phase)=(wanted,'return');
+        IF r.edition IS NULL OR webos_inventory.agency_cash(wanted)<>0 OR NOT EXISTS(SELECT FROM webos_inventory.agency_posting
+            WHERE (mission,stage)=(wanted,'advance')) THEN
+            RAISE EXCEPTION 'Receive the goods, post the advance and account for all surplus funds first' USING ERRCODE='WM409'; END IF;
+        paid_date:=(greatest(r.signed_at,to_timestamp(returned.created_at)) AT TIME ZONE 'UTC')::date;
+        memo:=memo||' · '||bought.reference||coalesce(' · '||returned.reference,'');
+        lines:=jsonb_build_array(webos_accounting.tender_line(l.mapping->>'stock',bought.amount*100,'Owned stock received'),
+            webos_accounting.tender_line(l.mapping->>'held',-a.amount*100,'Clear the original purchasing advance'));
+        IF m.commission>0 THEN lines:=lines||jsonb_build_array(
+            webos_accounting.tender_line(l.mapping->>'commission',m.commission*100,'Agreed commission earned')); END IF;
+        IF bought.transfer_fee>0 THEN lines:=lines||jsonb_build_array(
+            webos_accounting.tender_line(l.mapping->>'fee',bought.transfer_fee*100,'Supplier sending fee')); END IF;
+        IF returned.operation IS NOT NULL THEN
+            lines:=lines||jsonb_build_array(webos_accounting.tender_line(l.mapping->>'wallet',returned.amount*100,'Unused funds returned'));
+            IF returned.transfer_fee>0 THEN lines:=lines||jsonb_build_array(
+                webos_accounting.tender_line(l.mapping->>'fee',returned.transfer_fee*100,'Surplus return fee')); END IF;
+        END IF;
+    ELSE RAISE EXCEPTION 'Choose the advance or its reconciled settlement' USING ERRCODE='22023';
+    END IF;
+    IF coalesce(b.backup_header#>>'{settings,closeDate}','')>=paid_date::text THEN
+        RAISE EXCEPTION 'Use an open Accounting period for the dated receipt' USING ERRCODE='WM409'; END IF;
+    j:=jsonb_build_object('id','agency-'||wanted||'-'||stage_value,'num','AGENT-'||wanted||'-'||stage_value,
+        'type','journal','date',paid_date,'memo',memo,'lines',lines);
+    INSERT INTO webos_inventory.agency_posting(mission,stage,journal) VALUES(wanted,stage_value,j);
+    posted:=webos_accounting.tender_write(f,b,j,who);
+    UPDATE webos_inventory.agency_posting SET edition=posted WHERE (mission,stage)=(wanted,stage_value);
+    RETURN webos_inventory.agency_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.agency_keep_journals() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_inventory.agency_posting p JOIN webos_inventory.agency_accounts a USING(mission)
+       JOIN webos_inventory.agency_mission m ON m.id=p.mission
+       WHERE (m.principal,a.item)=(NEW.subject,NEW.id) AND NOT EXISTS(
+          SELECT FROM webos_accounting.snapshot x JOIN webos_accounting.book b USING(snapshot)
+          JOIN webos_accounting.record r ON (r.book,r.collection,r.id)=(b.book,'txns',p.journal->>'id')
+          WHERE (x.owner_subject,x.item,x.ordinal,b.local_id)=(NEW.subject,NEW.id,NEW.ordinal,a.book)
+            AND b.backup_header#>>'{settings,currency}'='XCC'
+            AND r.fields-ARRAY['attachments','createdAt','updatedAt']=p.journal-ARRAY['id','lines']
+            AND (SELECT jsonb_agg(n.fields||jsonb_build_object('accountId',n.account,'debit',n.debit,'credit',n.credit)
+                        ORDER BY n.position) FROM webos_accounting.journal_line n WHERE (n.book,n.txn)=(b.book,r.id))=p.journal->'lines'))
+    THEN RAISE EXCEPTION 'Keep the signed purchasing advance and settlement in the original book' USING ERRCODE='WF409'; END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER agency_keep_journals AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='accounting/1-json-1') EXECUTE FUNCTION webos_inventory.agency_keep_journals();
+
+REVOKE ALL ON webos_inventory.agency_mission,webos_inventory.agency_party,webos_inventory.agency_transfer,
+    webos_inventory.agency_payments,webos_inventory.agency_expense,webos_inventory.agency_delivery,webos_inventory.agency_receipt,
+    webos_inventory.agency_accounts,webos_inventory.agency_posting FROM PUBLIC;
+
+DO $$
+DECLARE entry regprocedure;
+BEGIN
+    FOR entry IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='webos_inventory' AND starts_with(p.proname,'agency_') LOOP
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC',entry);
+    END LOOP;
+END $$;
+GRANT EXECUTE ON FUNCTION webos_inventory.agency_list(),webos_inventory.agency_details(uuid),webos_inventory.agency_pdf(uuid),
+    webos_inventory.agency_options(uuid,uuid,text,uuid,text),webos_inventory.agency_offer(uuid,uuid,uuid,text,uuid,text,jsonb),
+    webos_inventory.agency_sign_agent(uuid,uuid,text),webos_inventory.agency_supplier_options(uuid,uuid,uuid,text),
+    webos_inventory.agency_sign_supplier(uuid,uuid,uuid,text,text,text,text),
+    webos_inventory.agency_expense_options(uuid,uuid,text),webos_inventory.agency_attach_expense(uuid,uuid,text,text),
+    webos_inventory.agency_expense_original(uuid),webos_inventory.agency_record(uuid,text,text),
+    webos_inventory.agency_release(uuid),webos_inventory.agency_receive(uuid,jsonb,text),
+    webos_inventory.agency_ledger_options(uuid,uuid,text),webos_inventory.agency_bind(uuid,uuid,text,text,jsonb),
+    webos_inventory.agency_post(uuid,text) TO :"files_role";
+
+COMMIT;
