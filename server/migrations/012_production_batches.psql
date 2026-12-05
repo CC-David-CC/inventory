@@ -1,0 +1,444 @@
+BEGIN;
+
+CREATE TABLE webos_inventory.production_batch (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_business.workspace,
+    planner text NOT NULL REFERENCES webos_identity.subject,
+    operator text NOT NULL REFERENCES webos_identity.subject,
+    keeper text NOT NULL REFERENCES webos_identity.subject,
+    stockroom uuid NOT NULL,
+    origin bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    time_book uuid NOT NULL,
+    plan jsonb NOT NULL,
+    issued_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK(planner<>operator AND planner<>keeper AND operator<>keeper)
+);
+CREATE INDEX production_batch_business ON webos_inventory.production_batch(business,issued_at);
+CREATE TABLE webos_inventory.production_run (
+    batch uuid PRIMARY KEY REFERENCES webos_inventory.production_batch,
+    actual jsonb NOT NULL,
+    lines jsonb NOT NULL,
+    posted bigint NOT NULL UNIQUE REFERENCES webos_exchange.file_revision,
+    completed_at timestamptz NOT NULL
+);
+CREATE TABLE webos_inventory.production_receipt (
+    batch uuid PRIMARY KEY REFERENCES webos_inventory.production_run,
+    posted bigint NOT NULL UNIQUE REFERENCES webos_exchange.file_revision,
+    labor jsonb NOT NULL,
+    cost jsonb NOT NULL,
+    received_at timestamptz NOT NULL
+);
+CREATE TABLE webos_inventory.production_document (
+    batch uuid PRIMARY KEY REFERENCES webos_inventory.production_receipt,
+    offer uuid NOT NULL UNIQUE REFERENCES webos_exchange.offer,
+    request_id uuid NOT NULL UNIQUE
+);
+ALTER TABLE webos_inventory.production_batch ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.production_run ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.production_receipt ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.production_document ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_inventory.production_access(wanted uuid,who text) RETURNS webos_inventory.production_batch
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE b webos_inventory.production_batch;
+BEGIN
+    SELECT * INTO b FROM webos_inventory.production_batch t WHERE t.id=wanted;
+    IF b.id IS NULL OR NOT ((b.planner=who AND webos_inventory.replenish_buyer(b.business,who))
+        OR (who IN (b.operator,b.keeper) AND webos_inventory.farm_keeper(b.business,who))) THEN
+        RAISE EXCEPTION 'Production batch unavailable' USING ERRCODE='42501';
+    END IF;
+    RETURN b;
+END $$;
+
+CREATE FUNCTION webos_inventory.production_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); b webos_inventory.production_batch;
+BEGIN
+    b:=webos_inventory.production_access(wanted,who);
+    RETURN b.plan||jsonb_build_object('id',b.id,'issuedAt',b.issued_at,
+        'role',CASE WHEN who=b.planner THEN 'planner' WHEN who=b.operator THEN 'operator' ELSE 'keeper' END,
+        'laborTask','Batch '||b.id,
+        'materialIssue',(SELECT jsonb_build_object('lines',r.lines,'revision',f.item::text||'.'||f.ordinal,'signedAt',r.completed_at)
+            FROM webos_inventory.production_run r JOIN webos_exchange.file_revision f ON f.revision=r.posted WHERE r.batch=b.id),
+        'receipt',(SELECT jsonb_build_object('revision',f.item::text||'.'||f.ordinal,'labor',r.labor,
+            'cost',r.cost,'signedAt',r.received_at) FROM webos_inventory.production_receipt r
+            JOIN webos_exchange.file_revision f ON f.revision=r.posted WHERE r.batch=b.id),
+        'document',(SELECT p.offer FROM webos_inventory.production_document p WHERE p.batch=b.id));
+END $$;
+
+CREATE FUNCTION webos_inventory.production_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read');
+BEGIN
+    RETURN jsonb_build_object('businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name)
+        ORDER BY b.name,b.id),'[]') FROM webos_teams.business b WHERE webos_inventory.replenish_buyer(b.id,who)),
+        'batches',(SELECT coalesce(jsonb_agg(webos_inventory.production_details(t.id) ORDER BY t.issued_at DESC,t.id),'[]')
+        FROM (SELECT b.id,b.issued_at FROM webos_inventory.production_batch b
+            WHERE (b.planner=who AND webos_inventory.replenish_buyer(b.business,who))
+                OR (who IN (b.operator,b.keeper) AND webos_inventory.farm_keeper(b.business,who))
+            ORDER BY b.issued_at DESC,b.id LIMIT 100) t));
+END $$;
+
+CREATE FUNCTION webos_inventory.production_time_book(team uuid,planner_id text,item_id uuid)
+RETURNS webos_files.current_app_project LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE book webos_files.current_app_project;
+BEGIN
+    SELECT p.* INTO book FROM webos_files.current_app_project p
+        WHERE (p.subject,p.id,p.codec)=(planner_id,item_id,'time-tracking/1-json-1');
+    IF book.id IS NULL OR EXISTS(SELECT FROM webos_teams.working_copy c WHERE (c.worker,c.item)=(planner_id,item_id))
+        OR NOT EXISTS(SELECT FROM webos_teams.project p WHERE (p.kind,p.owner_subject,p.item,p.business)
+            =('time-tracking',planner_id,item_id,team)) THEN
+        RAISE EXCEPTION 'Share the original Time Tracking book with this business first' USING ERRCODE='WF409';
+    END IF;
+    RETURN book;
+END $$;
+
+CREATE FUNCTION webos_inventory.production_options(team uuid,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read');
+    book webos_files.current_app_project:=webos_inventory.replenish_book(team,who,item_id,expected);
+    data jsonb:=webos_inventory.read_native(who,book.id,book.ordinal)#>'{backup,data}';
+BEGIN
+    RETURN jsonb_build_object('locations',data->'locations','currency',data#>>'{settings,currency}',
+        'products',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',p->'id','name',p->'name','unit',p->'unit')
+            ORDER BY p->>'name',p->>'id'),'[]') FROM jsonb_array_elements(data->'products') p
+            WHERE p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell'),
+        'workers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username)
+            ORDER BY a.username),'[]') FROM webos_teams.member m JOIN webos_identity.account a ON a.subject=m.subject
+            WHERE m.business=team AND a.subject<>who AND webos_inventory.farm_keeper(team,a.subject)),
+        'timeBooks',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',p.id,'title',p.title)
+            ORDER BY p.title,p.id),'[]') FROM webos_files.current_app_project p JOIN webos_teams.project t
+                ON (t.owner_subject,t.item)=(p.subject,p.id)
+            WHERE (p.subject,p.codec,t.business,t.kind)=(who,'time-tracking/1-json-1',team,'time-tracking')));
+END $$;
+
+CREATE FUNCTION webos_inventory.production_issue(wanted uuid,team uuid,item_id uuid,expected text,time_id uuid,
+    operator_id text,keeper_id text,title_value text,input_id text,output_id text,lines jsonb)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); b webos_inventory.production_batch;
+    book webos_files.current_app_project; time_book webos_files.current_app_project;
+    data jsonb; material_bin jsonb; store_bin jsonb; row jsonb; product jsonb; checked jsonb:='[]'; packet jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_inventory.replenish_buyer(team,who) OR who IN (operator_id,keeper_id) OR operator_id=keeper_id
+        OR NOT webos_inventory.farm_keeper(team,operator_id) OR NOT webos_inventory.farm_keeper(team,keeper_id) THEN
+        RAISE EXCEPTION 'Appoint separate production and receiving workers' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO b FROM webos_inventory.production_batch j WHERE j.id=wanted;
+    IF FOUND THEN
+        IF (b.business,b.planner,b.stockroom,b.time_book,b.operator,b.keeper,
+                b.plan->>'title',b.plan->>'sourceRevision',b.plan->>'stockFrom',b.plan->>'stockTo',b.plan->'requestLines')
+            IS DISTINCT FROM (team,who,item_id,time_id,operator_id,keeper_id,title_value,expected,input_id,output_id,lines) THEN
+            RAISE EXCEPTION 'That batch number is already in use with different terms' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_inventory.production_details(wanted);
+    END IF;
+    book:=webos_inventory.replenish_book(team,who,item_id,expected);
+    time_book:=webos_inventory.production_time_book(team,who,time_id);
+    IF NOT EXISTS(SELECT FROM webos_teams.project tp JOIN webos_teams.project_grant g USING(business,project)
+        WHERE (tp.owner_subject,tp.item,tp.kind,tp.business,g.subject,g.command)
+              =(who,time_id,'time-tracking',team,operator_id,'time-tracking.edit-project')) THEN
+        RAISE EXCEPTION 'Give the operator editing access to the selected Time Tracking book' USING ERRCODE='WF409';
+    END IF;
+    data:=webos_inventory.read_native(who,book.id,book.ordinal)#>'{backup,data}';
+    SELECT l INTO material_bin FROM jsonb_array_elements(data->'locations') l WHERE l->>'id'=input_id;
+    SELECT l INTO store_bin FROM jsonb_array_elements(data->'locations') l WHERE l->>'id'=output_id;
+    IF material_bin IS NULL OR store_bin IS NULL THEN
+        RAISE EXCEPTION 'Choose existing materials and finished-goods locations' USING ERRCODE='WF409';
+    END IF;
+    IF jsonb_typeof(lines) IS DISTINCT FROM 'array' OR jsonb_array_length(lines) NOT BETWEEN 2 AND 40
+       OR NOT EXISTS(SELECT FROM jsonb_array_elements(lines) l WHERE l->>'kind'='input')
+       OR (SELECT count(*) FROM jsonb_array_elements(lines) l WHERE l->>'kind'='output')<>1
+       OR EXISTS(SELECT FROM jsonb_array_elements(lines) l GROUP BY l->>'kind',l->>'product' HAVING count(*)>1)
+       OR EXISTS(SELECT FROM jsonb_array_elements(lines) l WHERE l->>'kind'<>'waste' GROUP BY l->>'product' HAVING count(*)>1) THEN
+        RAISE EXCEPTION 'Plan material lines and one main output with distinct stock items' USING ERRCODE='22023';
+    END IF;
+    FOR row IN SELECT l FROM jsonb_array_elements(lines) l LOOP
+        SELECT p INTO product FROM jsonb_array_elements(data->'products') p WHERE p->>'id'=row->>'product'
+            AND p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell';
+        IF product IS NULL OR coalesce(row->>'kind','') NOT IN ('input','output','byproduct','waste')
+            OR webos_inventory.units(row->'quantity',product->>'unit'='each')<=0 THEN
+            RAISE EXCEPTION 'Choose valid planned items and quantities' USING ERRCODE='22023';
+        END IF;
+        checked:=checked||jsonb_build_array(row||jsonb_build_object('name',product->'name','unit',product->'unit'));
+    END LOOP;
+    packet:=jsonb_build_object('title',title_value,'sourceRevision',expected,'stockFrom',input_id,'stockTo',output_id,
+        'materialsLocation',material_bin->'name','receivingLocation',store_bin->'name','timeBook',time_book.title,
+        'currency',data#>>'{settings,currency}','operator',(SELECT username FROM webos_identity.account WHERE subject=operator_id),
+        'keeper',(SELECT username FROM webos_identity.account WHERE subject=keeper_id),'lines',checked,'requestLines',lines);
+    INSERT INTO webos_inventory.production_batch(id,business,planner,operator,keeper,stockroom,origin,time_book,plan)
+        VALUES(wanted,team,who,operator_id,keeper_id,item_id,webos_exchange.reference(who,item_id,book.ordinal),time_id,packet);
+    RETURN webos_inventory.production_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.production_stockroom(b webos_inventory.production_batch)
+RETURNS webos_files.current_app_project LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE f webos_files.current_app_project;
+BEGIN
+    SELECT p.* INTO f FROM webos_files.current_app_project p
+        WHERE (p.subject,p.id,p.codec)=(b.planner,b.stockroom,'inventory/1-json-1');
+    IF f.id IS NULL OR NOT webos_inventory.replenish_buyer(b.business,b.planner)
+        OR EXISTS(SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(b.planner,b.stockroom)
+            AND p.business<>b.business) THEN
+        RAISE EXCEPTION 'The original production stockroom is unavailable' USING ERRCODE='WF409';
+    END IF;
+    RETURN f;
+END $$;
+
+CREATE FUNCTION webos_inventory.production_stock_edition(book webos_files.current_app_project,doc jsonb,who text,stamp timestamptz)
+RETURNS bigint LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE spec webos_files.project_codec; next_edition bigint:=book.ordinal+1; body bytea;
+BEGIN
+    SELECT * INTO STRICT spec FROM webos_files.project_codec WHERE codec=book.codec;
+    body:=webos_files.write_generated(spec,book.subject,book.id,next_edition,doc);
+    IF octet_length(body)>33554432 THEN RAISE EXCEPTION 'Production stockroom exceeds 32 MiB' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_files.check_quota(book.subject,octet_length(body)-book.size,0);
+    INSERT INTO webos_files.revision(subject,id,ordinal,digest,actor,accepted_at,codec,export_size)
+        VALUES(book.subject,book.id,next_edition,encode(sha256(body),'hex'),who,stamp,book.codec,octet_length(body));
+    RETURN webos_exchange.reference(book.subject,book.id,next_edition);
+END $$;
+
+CREATE FUNCTION webos_inventory.production_stock_change(doc jsonb,b webos_inventory.production_batch,
+    movements jsonb,issue boolean,stamp timestamptz) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE at_ms bigint:=floor(extract(epoch FROM stamp)*1000)::bigint; line jsonb; entry jsonb; events jsonb:='[]';
+    bin jsonb; location_id text; product record; revised jsonb; qty numeric; received_cost numeric;
+BEGIN
+    IF doc#>>'{backup,data,settings,currency}' IS DISTINCT FROM b.plan->>'currency' THEN
+        RAISE EXCEPTION 'The production stockroom changed currency' USING ERRCODE='WF409';
+    END IF;
+    location_id:=b.plan->>CASE WHEN issue THEN 'stockFrom' ELSE 'stockTo' END;
+    SELECT l INTO bin FROM jsonb_array_elements(doc#>'{backup,data,locations}') l WHERE l->>'id'=location_id;
+    IF NOT FOUND OR bin->>'name' IS DISTINCT FROM b.plan->>CASE WHEN issue THEN 'materialsLocation' ELSE 'receivingLocation' END THEN
+        RAISE EXCEPTION 'The original production location changed' USING ERRCODE='WF409';
+    END IF;
+    FOR line IN SELECT l FROM jsonb_array_elements(movements) l WHERE (l->>'quantity')::numeric>0 LOOP
+        SELECT p.value,p.n INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY p(value,n)
+            WHERE (p.value->>'id',p.value->>'unit')=(line->>'product',line->>'unit')
+              AND p.value->'archived' IS DISTINCT FROM 'true' AND p.value->>'kit' IS DISTINCT FROM 'sell';
+        IF NOT FOUND THEN RAISE EXCEPTION 'The original production item or unit is unavailable' USING ERRCODE='WF409'; END IF;
+        qty:=(line->>'quantity')::numeric;
+        revised:=webos_inventory.apply_movement(product.value,location_id,(CASE WHEN issue THEN -qty ELSE qty END),at_ms);
+        IF NOT issue THEN
+            received_cost:=(line->>'costCents')::numeric/100;
+            revised:=jsonb_set(revised,'{cost}',to_jsonb(round(
+                ((product.value->>'quantity')::numeric*coalesce((product.value->>'cost')::numeric,0)+received_cost)
+                /(revised->>'quantity')::numeric,2)));
+        END IF;
+        doc:=jsonb_set(doc,ARRAY['backup','data','products',(product.n-1)::text],revised);
+        entry:=jsonb_build_object('id','batch-'||b.id||'-'||CASE WHEN issue THEN 'in-' ELSE 'out-' END||product.n,
+            'at',at_ms,'kind',CASE WHEN issue THEN 'remove' ELSE 'add' END,'productId',line->'product',
+            'name',line->'name','unit',line->'unit','delta',CASE WHEN issue THEN -qty ELSE qty END,
+            'quantity',revised->'quantity','locationId',location_id,'locationName',bin->'name','productionBatch',b.id,
+            'productionCostCents',line->'costCents','note','Batch '||b.id||' · '||(b.plan->>'title'));
+        IF issue THEN entry:=entry||jsonb_build_object('reason','internal');
+        ELSE entry:=entry||jsonb_build_object('cost',round(received_cost/qty,2)); END IF;
+        events:=events||jsonb_build_array(entry);
+    END LOOP;
+    RETURN jsonb_set(doc,'{backup,data,activity}',events||(doc#>'{backup,data,activity}'));
+END $$;
+
+CREATE FUNCTION webos_inventory.production_complete(wanted uuid,amounts jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); b webos_inventory.production_batch;
+    existing webos_inventory.production_run; book webos_files.current_app_project;
+    doc jsonb; line record; product jsonb; quantity numeric; calculated jsonb:='[]'; unit_cents bigint;
+    stamp timestamptz:=clock_timestamp(); accepted bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    b:=webos_inventory.production_access(wanted,who);
+    IF b.operator<>who THEN RAISE EXCEPTION 'Only the assigned operator can report production' USING ERRCODE='42501'; END IF;
+    SELECT * INTO existing FROM webos_inventory.production_run r WHERE r.batch=wanted;
+    IF FOUND THEN
+        IF existing.actual IS DISTINCT FROM amounts THEN
+            RAISE EXCEPTION 'This batch already has signed quantities' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_inventory.production_details(wanted);
+    END IF;
+    IF jsonb_typeof(amounts) IS DISTINCT FROM 'array' OR jsonb_array_length(amounts)<>jsonb_array_length(b.plan->'lines') THEN
+        RAISE EXCEPTION 'Enter an actual quantity for each planned line' USING ERRCODE='22023';
+    END IF;
+    book:=webos_inventory.production_stockroom(b);
+    doc:=webos_inventory.read_native(book.subject,book.id,book.ordinal);
+    FOR line IN SELECT p.value,amounts->(p.n-1)::integer AS measured
+       FROM jsonb_array_elements(b.plan->'lines') WITH ORDINALITY p(value,n) ORDER BY p.n LOOP
+        SELECT p INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}') p
+            WHERE (p->>'id',p->>'unit')=(line.value->>'product',line.value->>'unit')
+              AND p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell';
+        IF product IS NULL THEN RAISE EXCEPTION 'The planned stock item or unit is unavailable' USING ERRCODE='WF409'; END IF;
+        quantity:=webos_inventory.units(line.measured,product->>'unit'='each')::numeric/1000;
+        IF quantity<0 OR (quantity=0 AND line.value->>'kind'='output') THEN
+            RAISE EXCEPTION 'Report a positive main output and nonnegative actual quantities' USING ERRCODE='22023';
+        END IF;
+        unit_cents:=CASE WHEN line.value->>'kind' IN ('input','byproduct')
+                        THEN webos_inventory.minor_units(product->'cost') ELSE 0 END;
+        IF unit_cents IS NULL OR unit_cents<0 THEN
+            RAISE EXCEPTION 'Save a cost for every material and by-product' USING ERRCODE='WF409';
+        END IF;
+        calculated:=calculated||jsonb_build_array(line.value||jsonb_build_object('planned',line.value->'quantity',
+            'quantity',trim_scale(quantity),'costCents',round(quantity*unit_cents)));
+    END LOOP;
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(calculated) l WHERE l->>'kind'='input' AND (l->>'quantity')::numeric>0) THEN
+        RAISE EXCEPTION 'Report at least one consumed material' USING ERRCODE='22023';
+    END IF;
+    doc:=webos_inventory.production_stock_change(doc,b,(SELECT jsonb_agg(l)
+        FROM jsonb_array_elements(calculated) l WHERE l->>'kind'='input'),true,stamp);
+    accepted:=webos_inventory.production_stock_edition(book,doc,who,stamp);
+    INSERT INTO webos_inventory.production_run VALUES(wanted,amounts,calculated,accepted,stamp);
+    RETURN webos_inventory.production_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.production_labor(b webos_inventory.production_batch) RETURNS jsonb
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog SET jit=off AS $$
+DECLARE result jsonb;
+BEGIN
+    WITH heads AS MATERIALIZED (
+        SELECT DISTINCT ON (e.entry_key) e.* FROM webos_time.work_event e JOIN webos_time.approval_book t USING(owner_subject,item)
+        WHERE (t.business,e.owner_subject,e.item)=(b.business,b.planner,b.time_book)
+        ORDER BY e.entry_key,e.sequence DESC
+    ), labor AS (
+        SELECT e.event_id,e.entry_key,e.work_day,e.worked_seconds,e.currency,
+            round(e.hourly_rate*e.worked_seconds/36) AS cents,f.token
+        FROM heads e JOIN webos_exchange.revision_info f
+          ON (f.subject,f.id,f.ordinal)=(e.owner_subject,e.item,e.approved_edition)
+        JOIN webos_teams.submission s ON s.accepted=f.revision
+        JOIN webos_exchange.revision_info local ON local.revision=s.proposed AND local.subject=b.operator
+        JOIN webos_files.revision v ON (v.subject,v.id,v.ordinal)=(f.subject,f.id,f.ordinal)
+        JOIN LATERAL webos_time.input_records(webos_time.read_native(f.subject,f.id,f.ordinal)) event
+          ON event.native_key=e.entry_key
+        WHERE e.worked_seconds>0 AND e.currency=b.plan->>'currency' AND v.actor=b.operator
+          AND v.accepted_at>=b.issued_at AND event.body->>'task'='Batch '||b.id
+        GROUP BY e.event_id,e.entry_key,e.work_day,e.worked_seconds,e.currency,e.hourly_rate,f.token
+    )
+    SELECT coalesce(jsonb_agg(jsonb_build_object('event',l.event_id,'entry',l.entry_key,'day',l.work_day,
+        'seconds',l.worked_seconds,'costCents',l.cents,'revision',l.token) ORDER BY l.work_day,l.entry_key),'[]')
+    INTO result FROM labor l;
+    RETURN result;
+END $$;
+
+CREATE FUNCTION webos_inventory.production_cost(b webos_inventory.production_batch) RETURNS jsonb
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog SET jit=off AS $$
+DECLARE labor jsonb; run webos_inventory.production_run; materials numeric; work numeric; byproducts numeric; total numeric;
+    output_lines jsonb; result jsonb;
+BEGIN
+    SELECT * INTO run FROM webos_inventory.production_run r WHERE r.batch=b.id;
+    IF run.batch IS NULL THEN RAISE EXCEPTION 'The operator must sign the batch first' USING ERRCODE='WF409'; END IF;
+    labor:=webos_inventory.production_labor(b);
+    IF labor='[]' THEN
+        RAISE EXCEPTION 'Approve the operator’s Time Tracking entries with this exact batch task' USING ERRCODE='WF409';
+    END IF;
+    SELECT coalesce(sum((l->>'costCents')::numeric) FILTER(WHERE l->>'kind'='input'),0),
+        coalesce(sum((l->>'costCents')::numeric) FILTER(WHERE l->>'kind'='byproduct'),0)
+    INTO materials,byproducts FROM jsonb_array_elements(run.lines) l;
+    SELECT sum((l->>'costCents')::numeric) INTO work FROM jsonb_array_elements(labor) l;
+    total:=materials+work;
+    IF byproducts>total OR total>9007199254740991 THEN
+        RAISE EXCEPTION 'By-product value must fit within the total production cost' USING ERRCODE='WF409';
+    END IF;
+    SELECT jsonb_agg(CASE WHEN l->>'kind'='output' THEN l||jsonb_build_object('costCents',total-byproducts) ELSE l END
+        ORDER BY n) INTO output_lines
+        FROM jsonb_array_elements(run.lines) WITH ORDINALITY entries(l,n) WHERE l->>'kind' IN ('output','byproduct');
+    result:=jsonb_build_object('currency',b.plan->>'currency','materialCents',materials,'laborCents',work,'byproductCents',byproducts,
+        'outputCents',total-byproducts,'totalCents',total,'outputs',output_lines,'labor',labor);
+    RETURN result||jsonb_build_object('digest',encode(sha256(convert_to(result::text,'UTF8')),'hex'));
+END $$;
+
+CREATE FUNCTION webos_inventory.production_quote(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); b webos_inventory.production_batch; saved jsonb;
+BEGIN
+    b:=webos_inventory.production_access(wanted,who);
+    SELECT r.cost INTO saved FROM webos_inventory.production_receipt r WHERE r.batch=wanted;
+    IF FOUND THEN RETURN saved; END IF;
+    RETURN webos_inventory.production_cost(b);
+END $$;
+
+CREATE FUNCTION webos_inventory.production_receive(wanted uuid,reviewed text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); b webos_inventory.production_batch;
+    book webos_files.current_app_project; saved jsonb; quoted jsonb; doc jsonb; ref bigint; stamp timestamptz:=clock_timestamp();
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    b:=webos_inventory.production_access(wanted,who);
+    IF b.keeper<>who THEN RAISE EXCEPTION 'Only the assigned storekeeper can receive' USING ERRCODE='42501'; END IF;
+    SELECT r.cost INTO saved FROM webos_inventory.production_receipt r WHERE r.batch=wanted;
+    IF NOT FOUND THEN
+        quoted:=webos_inventory.production_cost(b);
+        IF quoted->>'digest' IS DISTINCT FROM reviewed THEN
+            RAISE EXCEPTION 'Review the current approved labor and quantities again' USING ERRCODE='WF409';
+        END IF;
+        book:=webos_inventory.production_stockroom(b);
+        doc:=webos_inventory.production_stock_change(webos_inventory.read_native(book.subject,book.id,book.ordinal),b,
+            quoted->'outputs',false,stamp);
+        ref:=webos_inventory.production_stock_edition(book,doc,who,stamp);
+        INSERT INTO webos_inventory.production_receipt VALUES(wanted,ref,quoted->'labor',quoted,stamp);
+    ELSIF saved->>'digest' IS DISTINCT FROM reviewed THEN
+        RAISE EXCEPTION 'Receipt already signed against different terms' USING ERRCODE='WF409';
+    END IF;
+    RETURN webos_inventory.production_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.production_publish(wanted uuid,target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); b webos_inventory.production_batch;
+    r webos_inventory.production_receipt; run webos_inventory.production_run; prior webos_inventory.production_document;
+    csv_file record; raw bytea; filename text; revision text; issued jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    b:=webos_inventory.production_access(wanted,who);
+    IF b.planner<>who THEN RAISE EXCEPTION 'Only the planner can send the batch record' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_inventory.production_document p WHERE p.batch=wanted;
+    IF FOUND THEN RETURN webos_inventory.production_details(wanted); END IF;
+    IF EXISTS(SELECT FROM webos_inventory.production_document p WHERE p.request_id=target) THEN
+        RAISE EXCEPTION 'This Records request belongs to a different batch' USING ERRCODE='WF409';
+    END IF;
+    SELECT * INTO r FROM webos_inventory.production_receipt p WHERE p.batch=wanted;
+    IF r.batch IS NULL THEN RAISE EXCEPTION 'Receive the batch before sending its record' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_records.exchange_actor();
+    SELECT * INTO STRICT run FROM webos_inventory.production_run p WHERE p.batch=wanted;
+    WITH facts AS (
+        SELECT 1 AS ordering,'Batch' AS label,b.id::text AS value
+        UNION ALL SELECT 2,'Title',b.plan->>'title'
+        UNION ALL SELECT 3,'Material issue',(SELECT f.token FROM webos_exchange.revision_info f WHERE f.revision=run.posted)
+        UNION ALL SELECT 4,'Stock receipt',(SELECT f.token FROM webos_exchange.revision_info f WHERE f.revision=r.posted)
+        UNION ALL SELECT 5,'Currency',r.cost->>'currency'
+        UNION ALL SELECT 6,'Materials cents',r.cost->>'materialCents'
+        UNION ALL SELECT 7,'Labor cents',r.cost->>'laborCents'
+        UNION ALL SELECT 8,'Total cents',r.cost->>'totalCents'
+        UNION ALL SELECT 9,'Main output cents',r.cost->>'outputCents'
+        UNION ALL SELECT 10,'By-product cents',r.cost->>'byproductCents'
+        UNION ALL SELECT 10+n::integer,l->>'kind'||' '||(l->>'name'),(l->>'quantity')||' '||(l->>'unit')
+          FROM jsonb_array_elements(run.lines) WITH ORDINALITY entries(l,n)
+        UNION ALL SELECT 50+n::integer,'Approved labor '||(l->>'entry'),
+            (l->>'seconds')||' seconds · '||(l->>'revision')||' · '||(l->>'event')
+          FROM jsonb_array_elements(r.labor) WITH ORDINALITY entries(l,n)
+    )
+    SELECT convert_to('Field,Value'||E'\r\n'||string_agg(webos_inventory.replenish_csv_cell(label)||','||
+        webos_inventory.replenish_csv_cell(value),E'\r\n' ORDER BY ordering)||E'\r\n','UTF8') INTO raw FROM facts;
+    filename:='Production batch '||b.id||'.csv';
+    SELECT * INTO STRICT csv_file FROM webos_files.accept_file(ARRAY[filename],NULL,raw,encode(sha256(raw),'hex'),NULL);
+    revision:=csv_file.id::text||'.'||csv_file.ordinal;
+    issued:=webos_exchange.issue('records',target,b.keeper,'Batch '||b.id,ARRAY[filename],revision,
+        jsonb_build_array(jsonb_build_object('path',jsonb_build_array(filename),'revision',revision)));
+    INSERT INTO webos_inventory.production_document VALUES(wanted,(issued->>'id')::uuid,target);
+    RETURN webos_inventory.production_details(wanted);
+END $$;
+
+REVOKE ALL ON FUNCTION webos_inventory.production_access(uuid,text),webos_inventory.production_details(uuid),
+    webos_inventory.production_list(),webos_inventory.production_time_book(uuid,text,uuid),
+    webos_inventory.production_options(uuid,uuid,text),
+    webos_inventory.production_issue(uuid,uuid,uuid,text,uuid,text,text,text,text,text,jsonb),
+    webos_inventory.production_stockroom(webos_inventory.production_batch),
+    webos_inventory.production_stock_edition(webos_files.current_app_project,jsonb,text,timestamptz),
+    webos_inventory.production_stock_change(jsonb,webos_inventory.production_batch,jsonb,boolean,timestamptz),
+    webos_inventory.production_complete(uuid,jsonb),webos_inventory.production_labor(webos_inventory.production_batch),
+    webos_inventory.production_cost(webos_inventory.production_batch),webos_inventory.production_quote(uuid),
+    webos_inventory.production_receive(uuid,text),webos_inventory.production_publish(uuid,uuid) FROM PUBLIC;
+
+GRANT EXECUTE ON FUNCTION webos_inventory.production_list(),webos_inventory.production_details(uuid),
+    webos_inventory.production_options(uuid,uuid,text),
+    webos_inventory.production_issue(uuid,uuid,uuid,text,uuid,text,text,text,text,text,jsonb),
+    webos_inventory.production_complete(uuid,jsonb),webos_inventory.production_quote(uuid),
+    webos_inventory.production_receive(uuid,text),webos_inventory.production_publish(uuid,uuid) TO :"files_role";
+
+COMMIT;

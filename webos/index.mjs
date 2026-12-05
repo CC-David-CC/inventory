@@ -21,11 +21,13 @@ export function mount(host) {
     const {installStockPosting} = await import('./native/stock-posting.mjs');
     const {installReplenishment} = await import('./native/replenishment.mjs');
     const {installFarmHarvests} = await import('./native/farm-harvests.mjs');
+    const {installProductionBatches} = await import('./native/production-batches.mjs');
     await installTeamProjects(view,context,controller.signal,manifest);
     if (context.valid() && !controller.signal.aborted) {
       installStockPosting(view,context,controller.signal);
       installReplenishment(view,host,context,controller.signal);
       installFarmHarvests(view,context,controller.signal);
+      installProductionBatches(view,host,context,controller.signal);
     }
   }).catch(error => {
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Stock posting unavailable.',error.message);

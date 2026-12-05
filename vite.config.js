@@ -14,6 +14,7 @@ export default defineConfig({
       add('stock-posting.mjs');
       add('replenishment.mjs');
       add('farm-harvests.mjs');
+      add('production-batches.mjs');
       for (const folder of ['legal']) for (const name of readdirSync(join('public',folder))) add(folder+'/'+name);
     },
   }],

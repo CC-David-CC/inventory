@@ -2,8 +2,11 @@
 import base64
 from datetime import date
 from decimal import Decimal
+import math
 import re
 from uuid import UUID
+
+from psycopg.types.json import Jsonb
 
 from webos_storage.policy import Denied, exact, parts
 from webos_storage.team_projects import TEAM_CATALOG_FIELDS, TEAM_FIELDS, dispatch_project
@@ -36,6 +39,17 @@ FARM_FIELDS = {
     'farm-receive': ('batch','digest'),
     'farm-cancel': ('batch',),
     'farm-season': (*FARM_SOURCE,'work','from','through'),
+}
+
+PRODUCTION_FIELDS = {
+    'production-list': (),
+    'production-details': ('batch',),
+    'production-options': FARM_SOURCE,
+    'production-issue': ('target',*FARM_SOURCE,'timeBook','operator','keeper','title','materials','receiving','lines'),
+    'production-complete': ('batch','amounts'),
+    'production-quote': ('batch',),
+    'production-receive': ('batch','digest'),
+    'production-publish': ('batch','target'),
 }
 
 
@@ -143,6 +157,43 @@ def farm_value(request, field):
     raise Denied('Review the harvest handoff form')
 
 
+def production_quantity(value, minimum):
+    if type(value) not in (int,float) or not minimum <= value <= 9007199254740 or not math.isfinite(value):
+        raise Denied('Enter a valid production quantity')
+    precise = Decimal(str(value))
+    if precise != precise.quantize(Decimal('.001')):
+        raise Denied('Use no more than three decimal places')
+    return value
+
+
+def production_value(request, field):
+    value = request[field]
+    if field in ('business','project','revision','target','batch','digest'):
+        return farm_value(request,field)
+    if field == 'timeBook':
+        return UUID(identifier(value))
+    if field in ('operator','keeper') and isinstance(value,str) and value.startswith('user:'):
+        identifier(value[5:])
+        return value
+    if field in ('materials','receiving') and isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}',value):
+        return value
+    if field == 'title' and isinstance(value,str) and value == value.strip() and 1 <= len(value) <= 120 and not re.search(r'[\x00-\x1f\x7f]',value):
+        return value
+    if field == 'lines' and isinstance(value,list) and 2 <= len(value) <= 40:
+        lines = []
+        for line in value:
+            if not isinstance(line,dict) or set(line) != {'kind','product','quantity'}:
+                raise Denied('Enter a planned stock item and quantity')
+            kind, product = line['kind'], line['product']
+            if kind not in ('input','output','byproduct','waste') or not isinstance(product,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',product):
+                raise Denied('Choose a valid production line')
+            lines.append({'kind':kind,'product':product,'quantity':production_quantity(line['quantity'],.001)})
+        return Jsonb(lines)
+    if field == 'amounts' and isinstance(value,list) and 2 <= len(value) <= 40:
+        return Jsonb([production_quantity(q,0) for q in value])
+    raise Denied('Review the production batch form')
+
+
 def workflow_request(store, principal, request, fields, value, writes):
     operation = request['operation']
     exact(request,('resource','operation',*fields))
@@ -167,6 +218,9 @@ def dispatch(store, principal, request):
     if operation in FARM_FIELDS:
         return workflow_request(store,principal,request,FARM_FIELDS[operation],farm_value,
                                 ('farm-offer','farm-receive','farm-cancel'))
+    if operation in PRODUCTION_FIELDS:
+        return workflow_request(store,principal,request,PRODUCTION_FIELDS[operation],production_value,
+                                ('production-issue','production-complete','production-receive','production-publish'))
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:
         result = dispatch_project(store,principal,request,app='inventory',catalog_projects=True)
         if operation == 'team-app-submit':
