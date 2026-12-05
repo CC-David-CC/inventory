@@ -161,12 +161,14 @@ BEGIN
         FROM jsonb_array_elements(data->'orders') po
         CROSS JOIN LATERAL jsonb_array_elements(po->'lines') l
         LEFT JOIN LATERAL (SELECT x FROM jsonb_array_elements(data->'suppliers') x WHERE x->>'id'=po->>'supplierId') vendor ON true
-        LEFT JOIN webos_inventory.replenishment signed ON signed.id::text=po->>'id'
+        LEFT JOIN webos_inventory.replenishment signed ON (signed.id::text,signed.business,signed.buyer)=(po->>'id',team,who)
+          AND EXISTS(SELECT FROM webos_exchange.file_revision f WHERE f.revision=signed.order_revision AND f.item=stock_item)
         LEFT JOIN webos_inventory.replenishment_confirmation ack ON ack.purchase=signed.id
         CROSS JOIN LATERAL (SELECT webos_inventory.replenish_day(po,vendor.x,today,zone_name) AS eta,
               greatest(0,(l->>'qty')::numeric-coalesce((l->>'received')::numeric,0)) AS qty) open_order
         WHERE coalesce(po->>'status','ordered') IN ('ordered','partial') AND l->>'productId'=product_id
-          AND coalesce(nullif(l->>'locationId',''),nullif(po->>'locationId',''),product->>'locationId')=loc_id
+          AND CASE WHEN signed.id IS NOT NULL THEN po->>'locationId'
+                   ELSE coalesce(nullif(l->>'locationId',''),nullif(po->>'locationId',''),product->>'locationId') END=loc_id
           AND open_order.qty>0
     ) o;
     hand:=coalesce((product#>>ARRAY['stock',loc_id])::numeric,0);
