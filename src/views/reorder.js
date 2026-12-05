@@ -14,7 +14,7 @@ import { codeFor } from '../lib/sources.js';
 import { STATUS_LABELS } from '../lib/inventory.js';
 import { formatQtyIn, unitLabel, roundQty, isCountUnit } from '../lib/units.js';
 import { toCSV } from '../lib/csv.js';
-import { formatMoney, downloadFile, dateStamp, timeAgo } from '../lib/util.js';
+import { formatMoney, downloadFile, dateStamp, timeAgo, round2 } from '../lib/util.js';
 import { productHref } from './product.js';
 import { openReceiveForm } from '../ui/receiveform.js';
 import { printSheet, printTable } from '../ui/print.js';
@@ -290,7 +290,7 @@ export function reorderView() {
     const date = new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
     const quoted = sheet.lines.some(l => Number.isFinite(l.price));
     const prices = l => Number.isFinite(l.price)
-      ? [formatMoney(l.price, sheet.currency), formatMoney(l.qty*l.price, sheet.currency)]
+      ? [formatMoney(l.price, sheet.currency), formatMoney(round2(l.qty * l.price), sheet.currency)]
       : ['', ''];
     printSheet(
       printTable(

@@ -10,7 +10,7 @@ import { coverDays, DEFAULT_SAFETY_DAYS } from './demand.js';
 import { sourcesOf, sourceFor, preferredSource, cheapestSource, packSizeFrom, leadTimeFrom } from './sources.js';
 import { isKit } from './kits.js';
 import { escapeFormula } from './csv.js';
-import { asList } from './util.js';
+import { asList, round2 } from './util.js';
 
 /**
  * How many to order. A per-product `reorderQty` — "when it runs low,
@@ -237,7 +237,7 @@ export function orderToText(order, { title = 'Order', date = null } = {}) {
     // what made an order sheet worse than a phone call.
     const ref = l.code ? ` (${l.code})` : (l.sku ? ` (${l.sku})` : '');
     const price = quoted && Number.isFinite(l.price)
-      ? ` · ${l.price.toFixed(2)} ${order.currency} per ${unitLabel(l.unit, 1)} · ${(l.qty*l.price).toFixed(2)} ${order.currency} total` : '';
+      ? ` · ${l.price.toFixed(2)} ${order.currency} per ${unitLabel(l.unit, 1)} · ${round2(l.qty * l.price).toFixed(2)} ${order.currency} total` : '';
     return `${qty}  ${l.name}${ref}${price}`;
   });
   return [
@@ -257,7 +257,7 @@ export function orderRows(order) {
   const lines = asList(order.lines);
   const quoted = /^[A-Z]{3}$/.test(order.currency || '') && lines.some(l => Number.isFinite(l.price));
   const priceCells = (l) => Number.isFinite(l.price)
-    ? [l.price.toFixed(2), (l.qty*l.price).toFixed(2), order.currency] : ['', '', ''];
+    ? [l.price.toFixed(2), round2(l.qty * l.price).toFixed(2), order.currency] : ['', '', ''];
   // Same CWE-1236 guard as every other CSV export: the sheet is opened
   // in a spreadsheet, and names, codes, SKUs, and units are free text.
   return [
