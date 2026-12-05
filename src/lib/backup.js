@@ -8,6 +8,7 @@
 
 import { dateStamp, uid } from './util.js';
 import { validMealPlans } from './pantry.js';
+import { validEstateHistory } from './estate-work.js';
 
 export const BACKUP_APP = 'webos-inventory';
 export const BACKUP_VERSION = 1;
@@ -94,6 +95,10 @@ export function validateBackup(raw) {
   }
   if (Object.hasOwn(body, 'mealPlans') && !validMealPlans(body.mealPlans)) {
     return { ok: false, error: 'That file contains an invalid pantry meal request.' };
+  }
+  if (!validEstateHistory([...(Array.isArray(body.activity) ? body.activity : []),
+    ...Object.values(body.archives ?? {}).flat()])) {
+    return { ok: false, error: 'That file contains an invalid estate work record or stock movement.' };
   }
   const data = {
     settings: body.settings && typeof body.settings === 'object' && !Array.isArray(body.settings) ? body.settings : {},

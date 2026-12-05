@@ -618,3 +618,5 @@ button.settings-row:hover { background: var(--surface-2); }
      fingertip-hostile. */
   .pick-cell input, .card-pick { width: 22px; height: 22px; }
 }
+.estate-work dd { margin: 0 0 .65em; overflow-wrap: anywhere; }
+.estate-work dt { font-weight: 600; }

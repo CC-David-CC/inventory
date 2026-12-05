@@ -10,6 +10,7 @@ import { dashboardView } from '../views/dashboard.js';
 import { productsView } from '../views/products.js';
 import { reorderView } from '../views/reorder.js';
 import { pantryView } from '../views/pantry.js';
+import { estateWorkView } from '../views/estate-work.js';
 import { stocktakeView } from '../views/stocktake.js';
 import { takeoutView } from '../views/takeout.js';
 import { productView, productIdFromHash } from '../views/product.js';
@@ -35,6 +36,7 @@ const ROUTES = [
   { hash: '#/takeout', label: 'Take out', icon: 'packageMinus', view: takeoutView },
   { hash: '#/reorder', label: 'Reorder', icon: 'cart', view: reorderView, tab: true },
   { hash: '#/pantry', label: 'Pantry', icon: 'boxes', view: pantryView },
+  { hash: '#/estate-work', label: 'Estate work', icon: 'clipboard', view: estateWorkView },
   { hash: '#/stocktake', label: 'Stocktake', icon: 'clipboard', view: stocktakeView },
   { hash: '#/history', label: 'History', icon: 'history', view: historyView, tab: true },
   { hash: '#/reports', label: 'Reports', icon: 'chart', view: reportsView },

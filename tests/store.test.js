@@ -47,6 +47,34 @@ it('orders a meal shortage for its pantry and reopens partial deliveries and pla
   expect(store.orderById(order.id)).toMatchObject({ status: 'partial', mealPlanId: plan.id, locationId: pantry.id });
 });
 
+it('records estate work with each stock movement or rolls the whole round back', async () => {
+  const estate = await store.addLocation({ name: 'Estate' });
+  const reserve = await store.addLocation({ name: 'Reserve' });
+  const crop = await store.addProduct({ name: 'Carrots', quantity: 4, locationId: reserve.id, unit: 'kg' });
+  const work = {
+    name: 'Harvest the east plot', parcel: 'Parcel 2', targetKind: 'plot', target: 'east-plot',
+    day: '2026-12-05', minutes: 75, locationId: estate.id,
+    propertyRevision: '11111111-1111-4111-8111-111111111111.1',
+    visitRevision: '22222222-2222-4222-8222-222222222222.2',
+  };
+  const harvest = { movement: 'harvest', productId: crop.id, qty: 8 };
+  const loss = { movement: 'loss', productId: crop.id, qty: 1.5 };
+  await expect(store.recordEstateWork({ ...work, lines: [harvest, { ...loss, qty: 9 }] })).rejects.toThrow('insufficient');
+  expect(await store.loadEstateWork()).toEqual([]);
+  expect(store.productById(crop.id).stock).toEqual({ [reserve.id]: 4 });
+  await store.recordEstateWork({ ...work, lines: [harvest, loss] });
+  await store.init();
+  await expect(store.recordEstateWork({ ...work, lines: [harvest] })).rejects.toThrow('already been recorded');
+  const [saved] = await store.loadEstateWork();
+  expect(saved.work).toMatchObject({ target: 'east-plot', minutes: 75, visitRevision: work.visitRevision });
+  expect(saved.lines).toHaveLength(2);
+  expect(saved.lines).toEqual(expect.arrayContaining([
+    expect.objectContaining({ estateMovement: 'harvest', delta: 8 }),
+    expect.objectContaining({ estateMovement: 'loss', delta: -1.5, reason: 'lost' }),
+  ]));
+  expect(store.productById(crop.id).stock).toEqual({ [estate.id]: 6.5, [reserve.id]: 4 });
+});
+
 describe('init', () => {
   it('seeds defaults on a fresh account', () => {
     expect(store.settings).toEqual(DEFAULT_SETTINGS);

@@ -12,6 +12,7 @@ import { locationClock } from './location-books.js';
 
 /** Every kind the log can hold, in the order the filter offers them. */
 export const ACTIVITY_KINDS = [
+  { key: 'estate-work', label: 'Estate work', icon: 'clipboard' },
   { key: 'add', label: 'Received', icon: 'packagePlus' },
   { key: 'remove', label: 'Removed', icon: 'packageMinus' },
   { key: 'recount', label: 'Recounted', icon: 'clipboard' },

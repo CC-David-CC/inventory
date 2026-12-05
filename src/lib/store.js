@@ -85,6 +85,7 @@ import { BACKUP_APP, BACKUP_VERSION, buildBackup, backupCounts, validateBackup }
 import { monthKey, mergeEntries, isRemovalReason } from './activity.js';
 import { migrateOrder, lineRemaining, OPEN_ORDER_STATUSES } from './reorder.js';
 import { pantryAvailability, pantryIngredient } from './pantry.js';
+import { estateMovements, estateMovementReason, prepareEstateWork } from './estate-work.js';
 import { DEFAULT_SAFETY_DAYS } from './demand.js';
 import { normalizeSources, sourceFor } from './sources.js';
 import {
@@ -1359,21 +1360,31 @@ class Store extends EventTarget {
     return this.#stockChange(() => this.#adjustStock(id, options));
   }
 
-  async #adjustStock(id, { delta = 0, set = null, note = '', locationId, reason = '', cost = null, price = null, expiryDate = '', lotDate = undefined } = {}) {
+  async #adjustStock(id, options) {
     const p = this.productById(id);
     if (!p) throw new Error('Product not found');
+    const { delta = 0, set = null, note = '', reason = '', price = null } = options;
     // A sell-as-kit holds no stock of its own: taking one out takes its
     // components out instead. Doing it here means every path that
     // removes stock — the dialog, a basket, a scan — gets it for free.
     if (kitMode(p) === 'sell' && set === null && Number(delta) < 0) {
       return this.#sellKit(p, { qty: -Number(delta), note, reason, price });
     }
+    if (this.#applyStockAdjustment(p, options)) {
+      this.#emit();
+      await this.#saveStock();
+    }
+    return p;
+  }
+
+  #applyStockAdjustment(p, { delta = 0, set = null, note = '', locationId, reason = '', cost = null, price = null,
+    expiryDate = '', lotDate = undefined, estateWorkId, estateMovement }) {
     const loc = locationId === undefined ? defaultLocationId(p) : (locationId || UNASSIGNED);
     const before = stockAt(p, loc);
     const totalBefore = Number(p.quantity) || 0;
     const raw = set !== null ? Number(set) || 0 : before + Number(delta || 0);
     const after = roundQty(Math.max(0, raw), p.unit);
-    if (after === before) return p;
+    if (after === before) return false;
     if (p.trackExpiry) {
       const held = lotsAt(p, loc);
       if (after > before) this.#writeLots(p, loc, addLot(held, expiryDate, round3(after - before)));
@@ -1402,7 +1413,7 @@ class Store extends EventTarget {
     const sale = kind === 'remove' ? unitMoney(price) : null;
     this.#log({
       kind,
-      productId: id,
+      productId: p.id,
       name: p.name,
       unit: normalizeUnit(p.unit),
       delta: round3(after - before),
@@ -1413,10 +1424,62 @@ class Store extends EventTarget {
       ...(kind === 'remove' && isRemovalReason(reason) ? { reason } : {}),
       ...(receiptCost !== null ? { cost: receiptCost } : {}),
       ...(sale !== null ? { price: sale, cost: round2(Number(p.cost) || 0) } : {}),
+      ...(estateWorkId && { estateWorkId, estateMovement }),
     });
-    this.#emit();
-    await this.#saveStock();
-    return p;
+    return true;
+  }
+
+  recordEstateWork(input) {
+    return this.#stockChange(async () => {
+      const work = prepareEstateWork(input);
+      const name = String(input.name ?? '').trim();
+      const location = this.locationById(input.locationId);
+      if (!name || name.length > 120 || !location || !Array.isArray(input.lines) || input.lines.length > 100) {
+        throw new Error('Enter the work performed and choose its inventory location.');
+      }
+      const history = await this.#stockHistory();
+      if (history.some(row => row.kind === 'estate-work' && row.work.visitRevision === work.visitRevision)) {
+        throw new Error('Estate work has already been recorded for this visit.');
+      }
+      const summary = this.#log({ kind: 'estate-work', name, work, locationId: location.id, locationName: location.name });
+      for (const line of input.lines) {
+        const product = this.productById(line.productId);
+        if (!product || product.archived || kitMode(product) === 'sell' || !Object.hasOwn(estateMovements, line.movement)) {
+          throw new Error('Choose an active stock item and a type of movement.');
+        }
+        const qty = line.qty;
+        if (!Number.isFinite(qty) || qty <= 0 || roundQty(qty, product.unit) !== qty) {
+          throw new Error('Enter a positive quantity in the stock item’s supported units.');
+        }
+        const harvest = line.movement === 'harvest';
+        if (!harvest && stockAt(product, location.id) < qty) {
+          throw new Error(`There is insufficient ${product.name} at ${location.name}.`);
+        }
+        if (harvest && !Number.isSafeInteger(Math.round((product.quantity + qty) * 1000))) {
+          throw new Error(`${product.name} exceeds the supported inventory amount.`);
+        }
+        const applied = this.#applyStockAdjustment(product, {
+          delta: harvest ? qty : -qty, reason: estateMovementReason[line.movement], locationId: location.id,
+          estateWorkId: summary.id, estateMovement: line.movement, note: name,
+        });
+        if (!applied) throw new Error(`The ${product.name} movement could not be recorded.`);
+      }
+      this.#emit();
+      await this.#saveStock();
+      return summary;
+    });
+  }
+
+  async loadEstateWork() {
+    const history = await this.#stockHistory();
+    const byWork = new Map();
+    for (const row of history) {
+      if (!row.estateWorkId) continue;
+      const lines = byWork.get(row.estateWorkId) ?? [];
+      lines.push(row);
+      byWork.set(row.estateWorkId, lines);
+    }
+    return history.filter(row => row.kind === 'estate-work').map(row => ({ ...row, lines: byWork.get(row.id) ?? [] }));
   }
 
   /**
@@ -1732,7 +1795,7 @@ class Store extends EventTarget {
 
   async #undoTransfers(token) {
     if (!token?.moves?.length) return;
-    const history = await this.#transferHistory();
+    const history = await this.#stockHistory();
     if (token.activityIds.some((id) => !history.some((entry) => entry.id === id)
       || history.some((entry) => entry.correctsTransferId === id))) {
       throw new Error('A transfer in this replenishment has already been corrected.');
@@ -1765,13 +1828,13 @@ class Store extends EventTarget {
     await this.#saveStock();
   }
 
-  async #transferHistory() {
+  async #stockHistory() {
     return mergeEntries(this.activity, this.#overflow, ...Object.values(await this.loadAllArchives()));
   }
 
   /** Compute the still-reversible stock using the original transfer and its corrections. */
   async previewTransferCorrection(id) {
-    const history = await this.#transferHistory();
+    const history = await this.#stockHistory();
     const original = history.find((entry) => entry.id === id && entry.kind === 'move' && entry.transfer);
     if (!original) throw new Error('This transfer has no recorded stock details.');
     const product = this.productById(original.productId);
