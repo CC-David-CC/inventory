@@ -84,6 +84,7 @@ import { upsertSnapshot, sameSnapshot } from './reports.js';
 import { BACKUP_APP, BACKUP_VERSION, buildBackup, backupCounts, validateBackup } from './backup.js';
 import { monthKey, mergeEntries, isRemovalReason } from './activity.js';
 import { migrateOrder, lineRemaining, OPEN_ORDER_STATUSES } from './reorder.js';
+import { pantryAvailability, pantryIngredient } from './pantry.js';
 import { DEFAULT_SAFETY_DAYS } from './demand.js';
 import { normalizeSources, sourceFor } from './sources.js';
 import {
@@ -169,6 +170,7 @@ const KV = {
   activity: 'inv:activity:v1',
   archives: 'inv:archives:v1',
   orders: 'inv:orders:v1',
+  mealPlans: 'inv:meal-plans:v1',
   counts: 'inv:counts:v1',
   stocktakes: 'inv:stocktakes:v1',
   takeout: 'inv:takeout:v1',
@@ -203,6 +205,7 @@ export function checkpointJournal({ backup, workspace }) {
   const { data } = backup;
   const rows = ['settings', 'products', 'families', 'locations', 'suppliers', 'activity', 'orders', 'stocktakes', 'snapshots']
     .map((key) => [KV[key], data[key]]);
+  rows.push([KV.mealPlans, data.mealPlans ?? []]);
   const archives = Object.entries(data.archives || {}).sort(([a], [b]) => b.localeCompare(a));
   rows.push([KV.archives, archives.map(([month, entries]) => ({ month, count: entries.length }))]);
   for (const [month, entries] of archives) rows.push([archiveKey(month), entries]);
@@ -251,6 +254,7 @@ class Store extends EventTarget {
   activity = [];
   archives = [];
   orders = [];
+  mealPlans = [];
   stocktake = null;
   stocktakes = [];
   takeout = null;
@@ -268,7 +272,7 @@ class Store extends EventTarget {
 
   async init() {
     await this.#persistence.init();
-    const [settings, products, families, locations, suppliers, activity, archives, orders, counts, stocktakes, takeout, snapshots, backups, user] = await Promise.all([
+    const [settings, products, families, locations, suppliers, activity, archives, orders, mealPlans, counts, stocktakes, takeout, snapshots, backups, user] = await Promise.all([
       this.#persistence.read(KV.settings),
       this.#persistence.read(KV.products),
       this.#persistence.read(KV.families),
@@ -277,6 +281,7 @@ class Store extends EventTarget {
       this.#persistence.read(KV.activity),
       this.#persistence.read(KV.archives),
       this.#persistence.read(KV.orders),
+      this.#persistence.read(KV.mealPlans),
       this.#persistence.read(KV.counts),
       this.#persistence.read(KV.stocktakes),
       this.#persistence.read(KV.takeout),
@@ -292,6 +297,7 @@ class Store extends EventTarget {
     this.activity = Array.isArray(activity) ? activity : [];
     this.archives = Array.isArray(archives) ? archives : [];
     this.orders = Array.isArray(orders) ? orders.map(migrateOrder) : [];
+    this.mealPlans = Array.isArray(mealPlans) ? mealPlans : [];
     this.stocktake = counts && Array.isArray(counts.rows) ? counts : null;
     this.stocktakes = Array.isArray(stocktakes) ? stocktakes : [];
     this.takeout = takeout && Array.isArray(takeout.lines) ? takeout : null;
@@ -2063,6 +2069,47 @@ class Store extends EventTarget {
 
   /* ---------- Purchase orders ---------- */
 
+  requestMealSupplies({ name, neededOn, locationId, lines }) {
+    return this.#stockChange(async () => {
+      const pantry = this.locations.find(location => location.id === locationId);
+      const meal = String(name ?? '').trim();
+      const date = new Date(neededOn + 'T00:00:00Z');
+      if (!pantry || !meal || meal.length > 120 || !/^\d{4}-\d{2}-\d{2}$/.test(neededOn) || neededOn.startsWith('0000') ||
+          !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== neededOn ||
+          !Array.isArray(lines) || !lines.length || lines.length > 100) {
+        throw new Error('Enter a meal, a pantry, a date, and up to 100 ingredients.');
+      }
+      const selected = new Set();
+      const ingredients = lines.map(({ productId, qty }) => {
+        const product = this.productById(productId);
+        const amount = roundQty(qty, product?.unit);
+        if (!pantryIngredient(product) || selected.has(productId) || amount <= 0 || amount > 1e9 || amount !== Number(qty)) {
+          throw new Error('Choose each ingredient once and enter a quantity in its stock unit.');
+        }
+        selected.add(productId);
+        return { id: productId, name: product.name.slice(0, 120), unit: normalizeUnit(product.unit), qty: amount };
+      });
+      const plan = { id: uid(), name: meal, neededOn, locationId, requestedAt: Date.now(), lines: ingredients };
+      this.mealPlans = [plan, ...this.mealPlans];
+      this.#emit();
+      await this.#save('mealPlans', this.mealPlans);
+      return plan;
+    }, ['mealPlans']);
+  }
+
+  placeMealOrder(planId, supplierId, expectedLines) {
+    return this.#stockChange(async () => {
+      const plan = this.mealPlans.find(row => row.id === planId);
+      if (!plan || !this.supplierById(supplierId)) throw new Error('Choose a saved meal request and supplier.');
+      const lines = pantryAvailability(this, plan).filter(row => row.toOrder > 0 &&
+        row.product.supplierId === supplierId).map(row => ({ productId: row.id, qty: row.toOrder }));
+      if (JSON.stringify(lines) !== JSON.stringify(expectedLines)) {
+        throw new Error('Pantry stock or outstanding orders changed. Review the latest quantities.');
+      }
+      return this.#placeOrder({ supplierId, lines, mealPlanId: plan.id, locationId: plan.locationId });
+    });
+  }
+
   orderById(id) {
     return this.orders.find((o) => o.id === id) || null;
   }
@@ -2097,7 +2144,7 @@ class Store extends EventTarget {
     return this.#stockChange(() => this.#placeOrder(...args));
   }
 
-  async #placeOrder({ supplierId = null, lines = [], reference = '' } = {}) {
+  async #placeOrder({ supplierId = null, lines = [], reference = '', mealPlanId, locationId } = {}) {
     const rows = lines
       .map((l) => {
         const p = this.productById(l.productId);
@@ -2133,6 +2180,7 @@ class Store extends EventTarget {
       orderedAt: now,
       receivedAt: null,
       lines: rows,
+      ...(mealPlanId ? { mealPlanId, locationId } : {}),
     };
     this.orders.unshift(order);
     this.#log({
@@ -2191,6 +2239,14 @@ class Store extends EventTarget {
   async #receiveOrderLines(id, arrived = [], { locationId } = {}) {
     const order = this.orderById(id);
     if (!order || !OPEN_ORDER_STATUSES.has(order.status)) throw new Error('Order not found');
+    if (order.mealPlanId) {
+      if (!this.locations.some(location => location.id === order.locationId)) throw new Error('The pantry on this order is unavailable.');
+      locationId = order.locationId;
+      if (order.lines.some(line => {
+        const product = this.productById(line.productId);
+        return product && normalizeUnit(product.unit) !== normalizeUnit(line.unit);
+      })) throw new Error('An ingredient unit changed. Review the order before receiving it.');
+    }
     const now = Date.now();
     const wanted = new Map((arrived || []).map((a) => [a.productId, Number(a.qty) || 0]));
     // A line may state what it actually cost this time; without one the
@@ -3021,10 +3077,10 @@ class Store extends EventTarget {
    * was keeping safe on the first adjustment after the restore.
    */
   importAll(...args) {
-    return this.#stockChange(() => this.#importAll(...args), ['settings', 'families', 'locations', 'suppliers', 'stocktake', 'stocktakes', 'takeout', 'snapshots', 'archives']);
+    return this.#stockChange(() => this.#importAll(...args), ['settings', 'families', 'locations', 'suppliers', 'mealPlans', 'stocktake', 'stocktakes', 'takeout', 'snapshots', 'archives']);
   }
 
-  async #importAll({ settings = {}, products = [], families = [], locations = [], suppliers = [], activity = [], orders = [], snapshots = [], stocktakes = [], archives = null }) {
+  async #importAll({ settings = {}, products = [], families = [], locations = [], suppliers = [], activity = [], orders = [], mealPlans = [], snapshots = [], stocktakes = [], archives = null }) {
     this.settings = { ...this.settings, ...settings };
     this.products = products.map(migrateProduct);
     this.families = Array.isArray(families) ? families : [];
@@ -3032,6 +3088,7 @@ class Store extends EventTarget {
     this.suppliers = suppliers;
     this.activity = activity;
     this.orders = Array.isArray(orders) ? orders.map(migrateOrder) : [];
+    this.mealPlans = mealPlans;
     // A count in progress froze rows for data that just got replaced,
     // and a basket names products that may no longer exist.
     this.stocktake = null;
@@ -3047,6 +3104,7 @@ class Store extends EventTarget {
       [KV.suppliers, this.suppliers],
       [KV.activity, this.activity],
       [KV.orders, this.orders],
+      [KV.mealPlans, this.mealPlans],
       [KV.counts, null],
       [KV.stocktakes, this.stocktakes],
       [KV.takeout, null],
@@ -3060,7 +3118,7 @@ class Store extends EventTarget {
    * (wiping sample data would only evict a real snapshot).
    */
   wipeAll(...args) {
-    return this.#stockChange(() => this.#wipeAll(...args), ['settings', 'families', 'locations', 'suppliers', 'stocktake', 'stocktakes', 'takeout', 'snapshots', 'archives']);
+    return this.#stockChange(() => this.#wipeAll(...args), ['settings', 'families', 'locations', 'suppliers', 'mealPlans', 'stocktake', 'stocktakes', 'takeout', 'snapshots', 'archives']);
   }
 
   async #wipeAll({ snapshot = true } = {}) {
@@ -3077,6 +3135,7 @@ class Store extends EventTarget {
     this.suppliers = [];
     this.activity = [];
     this.orders = [];
+    this.mealPlans = [];
     this.stocktake = null;
     this.stocktakes = [];
     this.takeout = null;
@@ -3091,6 +3150,7 @@ class Store extends EventTarget {
       [KV.suppliers, this.suppliers],
       [KV.activity, this.activity],
       [KV.orders, this.orders],
+      [KV.mealPlans, this.mealPlans],
       [KV.counts, null],
       [KV.stocktakes, this.stocktakes],
       [KV.takeout, null],
@@ -3104,7 +3164,7 @@ class Store extends EventTarget {
   /** Is there anything worth snapshotting? */
   get hasData() {
     return !!(this.products.length || this.locations.length || this.suppliers.length
-      || this.activity.length || this.archives.length || this.orders.length || this.stocktakes.length);
+      || this.activity.length || this.archives.length || this.orders.length || this.mealPlans.length || this.stocktakes.length);
   }
 
   /**

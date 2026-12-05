@@ -7,6 +7,7 @@
  */
 
 import { dateStamp, uid } from './util.js';
+import { validMealPlans } from './pantry.js';
 
 export const BACKUP_APP = 'webos-inventory';
 export const BACKUP_VERSION = 1;
@@ -19,7 +20,7 @@ const COLLECTIONS = ['products', 'locations', 'suppliers', 'activity', 'orders']
  * already, and a backup that dropped it would scatter every family it
  * restored back into loose products.
  */
-const EXTRAS = ['families', 'stocktakes'];
+const EXTRAS = ['families', 'stocktakes', 'mealPlans'];
 
 /** Snapshot of every collection, as stored (no ids rewritten). */
 export function backupData(store) {
@@ -34,6 +35,7 @@ export function backupData(store) {
     // in a restore dialog.
     families: store.families,
     stocktakes: store.stocktakes,
+    ...(store.mealPlans?.length ? { mealPlans: store.mealPlans } : {}),
     snapshots: store.snapshots,
   };
 }
@@ -89,6 +91,9 @@ export function validateBackup(raw) {
   }
   if (raw.version && Number(raw.version) > BACKUP_VERSION) {
     return { ok: false, error: 'That backup was made by a newer version of Inventory.' };
+  }
+  if (Object.hasOwn(body, 'mealPlans') && !validMealPlans(body.mealPlans)) {
+    return { ok: false, error: 'That file contains an invalid pantry meal request.' };
   }
   const data = {
     settings: body.settings && typeof body.settings === 'object' && !Array.isArray(body.settings) ? body.settings : {},

@@ -16,10 +16,35 @@ working.remove = (key) => kvData.delete(key);
 const { checkpointJournal, store, DEFAULT_SETTINGS } = await import('../src/lib/store.js');
 const { buildBackup } = await import('../src/lib/backup.js');
 const { totalStock } = await import('../src/lib/stock.js');
+const { pantryAvailability } = await import('../src/lib/pantry.js');
 
 beforeEach(async () => {
   kvData.clear();
   await store.init();
+});
+
+it('orders a meal shortage for its pantry and reopens partial deliveries and plans', async () => {
+  const pantry = await store.addLocation({ name: 'Pantry' });
+  const reserve = await store.addLocation({ name: 'Reserve' });
+  const supplier = await store.addSupplier({ name: 'Mill' });
+  const flour = await store.addProduct({ name: 'Flour', quantity: 30, unit: 'kg', locationId: reserve.id, supplierId: supplier.id });
+  await store.adjustStock(flour.id, { delta: 2, locationId: pantry.id });
+  await store.placeOrder({ supplierId: supplier.id, lines: [{ productId: flour.id, qty: 11 }] });
+  const plan = await store.requestMealSupplies({ name: 'Supper', neededOn: '2026-12-06', locationId: pantry.id,
+    lines: [{ productId: flour.id, qty: 7 }] });
+  const availability = () => pantryAvailability(store, store.mealPlans[0])[0];
+  expect(availability()).toMatchObject({ onHand: 2, onOrder: 0, toOrder: 5 });
+  const lines = [{ productId: flour.id, qty: 5 }];
+  const order = await store.placeMealOrder(plan.id, supplier.id, lines);
+  await expect(store.placeMealOrder(plan.id, supplier.id, lines)).rejects.toThrow(/changed/);
+  await store.receiveOrderLines(order.id, [{ productId: flour.id, qty: 3 }]);
+  const checkpoint = checkpointJournal({ backup: structuredClone(buildBackup(store, 0)), workspace: await store.checkpointDrafts() });
+  kvData.clear();
+  for (const [key, value] of checkpoint) kvData.set(key, value);
+  await store.init();
+  expect(store.productById(flour.id).stock).toEqual({ [pantry.id]: 5, [reserve.id]: 30 });
+  expect(availability()).toMatchObject({ onHand: 5, onOrder: 2, shortNow: 2, toOrder: 0 });
+  expect(store.orderById(order.id)).toMatchObject({ status: 'partial', mealPlanId: plan.id, locationId: pantry.id });
 });
 
 describe('init', () => {

@@ -142,7 +142,8 @@ export function openReceiveForm(orderId, { onSaved } = {}) {
     },
   },
     el('p.confirm-message', { style: { marginBottom: '12px' } },
-      'Each amount is added to stock at its usual location and noted as ',
+      order.mealPlanId ? 'Receiving into ' + store.locationName(order.locationId) + ' under ' :
+        'Each amount is added to stock at its usual location and noted as ',
       el('strong', {}, order.reference),
       '. Adjust a line down if the delivery came short, or its cost if the invoice says otherwise.'
     ),
