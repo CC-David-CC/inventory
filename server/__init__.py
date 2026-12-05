@@ -167,6 +167,26 @@ MARKET_FIELDS = {
     'market-draft': ('trade', *MARKET_SOURCE),
 }
 MARKET_WRITES = ('market-offer', 'market-accept', 'market-inspect', 'market-draft')
+BARTER_SOURCE = ('project', 'revision')
+BARTER_ORIGIN = ('business', *BARTER_SOURCE, 'stockroom', 'stockRevision')
+BARTER_FIELDS = {
+    'barter-list': (),
+    'barter-details': ('settlement',),
+    'barter-pdf': ('settlement',),
+    'barter-receipt-csv': ('settlement',),
+    'barter-options': BARTER_ORIGIN,
+    'barter-offer': ('settlement', *BARTER_ORIGIN, 'terms'),
+    'barter-receive-options': ('settlement', 'business', *BARTER_SOURCE),
+    'barter-accept': ('settlement', 'business', *BARTER_SOURCE, 'product', 'location', 'bookkeeper', 'digest'),
+    'barter-dispatch': ('settlement',),
+    'barter-receive': ('settlement', 'quantity', 'note'),
+    'barter-route-options': ('settlement', *BARTER_SOURCE),
+    'barter-bind': ('settlement', *BARTER_SOURCE, 'book', 'mapping'),
+    'barter-record-transfer': ('settlement', 'reference'),
+    'barter-post': ('settlement', 'phase'),
+}
+BARTER_WRITES = ('barter-offer', 'barter-accept', 'barter-dispatch', 'barter-receive', 'barter-bind',
+                 'barter-record-transfer', 'barter-post')
 
 
 def identifier(value):
@@ -576,6 +596,55 @@ def market_value(request, field):
     return regional_text(value, 500 if field=='note' else 160)
 
 
+def barter_person(value):
+    if not isinstance(value, str) or not value.startswith('user:'):
+        raise Denied('Choose the addressed participant')
+    identifier(value[5:])
+    return value
+
+
+def barter_terms(value):
+    if not isinstance(value, dict):
+        raise Denied('Review the settlement terms')
+    exact(value, ('contract', 'document', 'pdf', 'product', 'location', 'landlord', 'bookkeeper',
+                  'quantity', 'credit', 'rate'))
+    if not isinstance(value['pdf'], str) or not re.fullmatch(r'[a-f0-9]{64}', value['pdf']):
+        raise Denied('Choose the original agreement')
+    return Jsonb({**value, **{field: regional_text(value[field], 160)
+                              for field in ('contract', 'document', 'location', 'product')},
+                  'landlord': barter_person(value['landlord']), 'bookkeeper': barter_person(value['bookkeeper']),
+                  'quantity': production_quantity(value['quantity'], .001),
+                  'credit': integer(value['credit'], 1, 9_007_199_254_740_991),
+                  'rate': None if value['rate'] is None else integer(value['rate'], 1, 1_000_000)})
+
+
+def barter_value(request, field):
+    value = request[field]
+    if field in ('settlement', 'business', 'project', 'stockroom'):
+        return UUID(identifier(value))
+    if field in ('revision', 'stockRevision'):
+        project_revision(identifier(request['project' if field=='revision' else 'stockroom']), value)
+        return value
+    if field == 'terms':
+        return barter_terms(value)
+    if field == 'bookkeeper':
+        return barter_person(value)
+    if field == 'digest':
+        if isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value):
+            return value
+        raise Denied('Review the original signed terms')
+    if field == 'quantity':
+        return Jsonb(production_quantity(value, .001))
+    if field == 'mapping':
+        keys = {'obligation','balance','stock','valuation','cost','wallet','fee'}
+        if not isinstance(value, dict) or value.keys()-keys:
+            raise Denied('Choose the original Accounting accounts')
+        return Jsonb({key: regional_text(item, 160) for key, item in value.items()})
+    if field == 'phase' and value not in ('goods', 'wallet'):
+        raise Denied('Choose goods or the recorded wallet payment')
+    return regional_text(value, 500 if field=='note' else 160)
+
+
 def workflow_request(store, principal, request, fields, value, writes):
     operation = request['operation']
     exact(request,('resource','operation',*fields))
@@ -638,6 +707,16 @@ def dispatch(store, principal, request):
                 raise
             raise web.HTTPConflict(text=error.diag.message_primary) from error
         if operation in ('market-inspect', 'market-draft'):
+            notify(store, principal)
+        return result
+    if operation in BARTER_FIELDS:
+        try:
+            result = workflow_request(store, principal, request, BARTER_FIELDS[operation], barter_value, BARTER_WRITES)
+        except psycopg.Error as error:
+            if error.sqlstate != 'WM409':
+                raise
+            raise web.HTTPConflict(text=error.diag.message_primary) from error
+        if operation in ('barter-dispatch', 'barter-receive', 'barter-post'):
             notify(store, principal)
         return result
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:

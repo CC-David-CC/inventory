@@ -19,6 +19,8 @@ export function mount(host) {
     installConsignments(view,context,controller.signal,manifest.id);
     const {installMarketTrades} = await import('./market-trades.mjs');
     installMarketTrades(view,context,controller.signal,manifest.id);
+    const {installInKindSettlements} = await import('./in-kind-settlements.mjs');
+    installInKindSettlements(view,context,controller.signal,manifest.id);
     const {installRegionalShipments} = await import('./regional-shipments.mjs');
     if (context.valid() && !controller.signal.aborted) installRegionalShipments(view,context,controller.signal,manifest.id);
     const {installCommunityPrograms} = await import('./community-programs.mjs');
