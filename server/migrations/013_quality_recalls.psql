@@ -360,7 +360,7 @@ END $$;
 CREATE FUNCTION webos_inventory.recall_request(shipment_id uuid,target uuid,help_book uuid,expected text,qty numeric)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE who text:=webos_inventory.replenish_actor('replace'); s webos_inventory.recall_shipment; l webos_inventory.recall_lot;
-    f webos_files.current_app_project; r webos_inventory.recall_case; ticket_key text; ref bigint; wanted_title text;
+    f webos_files.current_app_project; r webos_inventory.recall_case; selected_ticket text; ref bigint; wanted_title text;
 BEGIN
     PERFORM pg_advisory_xact_lock(4831,0);
     SELECT * INTO s FROM webos_inventory.recall_shipment d WHERE (d.id,d.customer)=(shipment_id,who);
@@ -384,14 +384,14 @@ BEGIN
     IF f.id IS NULL OR EXISTS(SELECT FROM webos_teams.working_copy c WHERE (c.worker,c.item)=(who,help_book)) THEN
         RAISE EXCEPTION 'Save and choose your own original Help Desk ticket' USING ERRCODE='WF409'; END IF;
     wanted_title:='Return for recall '||s.id;
-    SELECT min(a->>0) INTO ticket_key FROM jsonb_array_elements(webos_helpdesk.read_native(who,f.id,f.ordinal)->'records') a
+    SELECT min(a->>0) INTO selected_ticket FROM jsonb_array_elements(webos_helpdesk.read_native(who,f.id,f.ordinal)->'records') a
         WHERE a->>0 ~ '^hd:[A-Za-z0-9_-]+:t:[0-9]+$' AND a#>>'{1,value,subject}'=wanted_title HAVING count(*)=1;
     IF NOT FOUND THEN RAISE EXCEPTION 'Save the Help Desk ticket with the exact return subject' USING ERRCODE='WF409'; END IF;
     IF EXISTS(SELECT FROM webos_inventory.recall_case c JOIN webos_exchange.file_revision t ON t.revision=c.ticket
-        WHERE (t.owner_subject,t.item,c.ticket_key)=(who,help_book,ticket_key)) THEN
+        WHERE (t.owner_subject,t.item,c.ticket_key)=(who,help_book,selected_ticket)) THEN
         RAISE EXCEPTION 'Use a new Help Desk ticket for another return' USING ERRCODE='WF409'; END IF;
     ref:=webos_exchange.reference(who,f.id,f.ordinal);
-    INSERT INTO webos_inventory.recall_case(id,shipment,ticket,ticket_key,quantity) VALUES(target,s.id,ref,ticket_key,qty);
+    INSERT INTO webos_inventory.recall_case(id,shipment,ticket,ticket_key,quantity) VALUES(target,s.id,ref,selected_ticket,qty);
     RETURN webos_inventory.recall_recipient_rows(s);
 END $$;
 
