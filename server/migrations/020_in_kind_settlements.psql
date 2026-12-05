@@ -189,6 +189,8 @@ BEGIN
        'sendFee',CASE WHEN duty='tenant-owner' AND r.stock IS NOT NULL AND principal IS NOT NULL AND p.operation IS NULL
             THEN webos_ledger.transfer_price() END,
        'accounts',(SELECT token FROM webos_exchange.revision_info WHERE revision=accounts.basis),
+       'journals',(SELECT coalesce(jsonb_object_agg(x.phase,x.journal),'{}') FROM webos_inventory.barter_posting x
+            WHERE (x.settlement,x.side)=(wanted,own_side) AND x.accepted IS NOT NULL),
        'posted',(SELECT coalesce(jsonb_object_agg(x.phase,i.token),'{}') FROM webos_inventory.barter_posting x
             JOIN webos_exchange.revision_info i ON i.revision=x.accepted WHERE (x.settlement,x.side)=(wanted,own_side)));
 END $$;
