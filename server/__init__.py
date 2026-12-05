@@ -6,6 +6,8 @@ import math
 import re
 from uuid import UUID
 
+from aiohttp import web
+import psycopg
 from psycopg.types.json import Jsonb
 
 from webos_storage.policy import Denied, exact, integer, parts
@@ -629,7 +631,12 @@ def dispatch(store, principal, request):
             notify(store, principal)
         return result
     if operation in MARKET_FIELDS:
-        result = workflow_request(store, principal, request, MARKET_FIELDS[operation], market_value, MARKET_WRITES)
+        try:
+            result = workflow_request(store, principal, request, MARKET_FIELDS[operation], market_value, MARKET_WRITES)
+        except psycopg.Error as error:
+            if error.sqlstate != 'WM409':
+                raise
+            raise web.HTTPConflict(text=error.diag.message_primary) from error
         if operation in ('market-inspect', 'market-draft'):
             notify(store, principal)
         return result

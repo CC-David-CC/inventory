@@ -169,6 +169,15 @@ BEGIN
           'voided',(SELECT token FROM webos_exchange.revision_info WHERE revision=b.voided)) END);
 END $$;
 
+CREATE FUNCTION webos_inventory.market_stock(f webos_files.current_app_project)
+RETURNS TABLE(location text,location_name text,product text,sku text,name text,unit text,expiry boolean,held numeric)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT s.* FROM webos_inventory.regional_stock(f) s
+    WHERE EXISTS(SELECT FROM jsonb_array_elements(
+        webos_inventory.read_native(f.subject,f.id,f.ordinal)#>'{backup,data,products}') p
+        WHERE p->>'id'=s.product AND p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell')
+$$;
+
 CREATE FUNCTION webos_inventory.market_options(team uuid,project_id uuid,expected text,stock_id uuid,stock_revision text)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE who text:=webos_inventory.market_actor('read'); f webos_files.current_app_project; stock webos_files.current_app_project;
@@ -178,7 +187,7 @@ BEGIN
     stock:=webos_inventory.wholesale_source(who,team,stock_id,stock_revision,'inventory/1-json-1');
     RETURN jsonb_build_object(
         'contracts',(SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.title,c.name),'[]') FROM webos_inventory.regional_contracts(f) c),
-        'stock',(SELECT coalesce(jsonb_agg(to_jsonb(s) ORDER BY s.location_name,s.name),'[]') FROM webos_inventory.regional_stock(stock) s WHERE s.held>0),
+        'stock',(SELECT coalesce(jsonb_agg(to_jsonb(s) ORDER BY s.location_name,s.name),'[]') FROM webos_inventory.market_stock(stock) s WHERE s.held>0),
         'buyers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
             FROM webos_identity.account a WHERE a.subject<>who AND webos_inventory.market_buyer(team,a.subject)),
         'clerks',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
@@ -209,7 +218,7 @@ BEGIN
     SELECT * INTO prior FROM webos_inventory.market_trade WHERE id=wanted;
     IF FOUND THEN
         IF prior.producer<>who OR prior.terms IS DISTINCT FROM request THEN
-            RAISE EXCEPTION 'This trade reference has different terms' USING ERRCODE='WF409'; END IF;
+            RAISE EXCEPTION 'This trade reference has different terms' USING ERRCODE='WM409'; END IF;
         RETURN webos_inventory.market_details(wanted);
     END IF;
     IF buyer_id IN (who,clerk_id) OR clerk_id=who OR NOT webos_inventory.market_clerk(team,clerk_id)
@@ -220,14 +229,14 @@ BEGIN
     SELECT * INTO agreement_row FROM webos_inventory.regional_contracts(f) r
         WHERE (r.contract,r.document,r.digest)=(terms_value->>'contract',terms_value->>'document',terms_value->>'pdf');
     IF NOT FOUND OR agreement_row.amount::numeric*packs>9007199254740991 THEN
-        RAISE EXCEPTION 'Choose the signed agreement PDF and a supported price per pack' USING ERRCODE='WF409'; END IF;
-    SELECT * INTO selection FROM webos_inventory.regional_stock(stock) s
+        RAISE EXCEPTION 'Choose the signed agreement PDF and a supported price per pack' USING ERRCODE='WM409'; END IF;
+    SELECT * INTO selection FROM webos_inventory.market_stock(stock) s
         WHERE (s.product,s.location)=(terms_value->>'product',terms_value->>'location');
-    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the original stock item and location' USING ERRCODE='WF409'; END IF;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the original stock item and location' USING ERRCODE='WM409'; END IF;
     size:=webos_inventory.units(terms_value->'packSize',selection.unit='each');
     IF size<=0 OR size::numeric*packs>selection.held*1000 OR size::numeric*packs>9007199254740991
         OR (webos_inventory.read_native(stock.subject,stock.id,stock.ordinal)#>>'{backup,data,settings,currency}') IS DISTINCT FROM agreement_row.currency THEN
-        RAISE EXCEPTION 'Keep the original stock unit and currency and offer packs the stockroom can fill' USING ERRCODE='WF409'; END IF;
+        RAISE EXCEPTION 'Keep the original stock unit and currency and offer packs the stockroom can fill' USING ERRCODE='WM409'; END IF;
     PERFORM webos_teams.bind_app_project(team,f.id,expected,'contracts/1-json-1');
     PERFORM webos_teams.bind_app_project(team,stock.id,stock_revision,'inventory/1-json-1');
     origin:=webos_exchange.reference(f.subject,f.id,f.ordinal);
@@ -245,7 +254,7 @@ END $$;
 CREATE FUNCTION webos_inventory.market_targets(t webos_inventory.market_trade,f webos_files.current_app_project)
 RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
     SELECT coalesce(jsonb_agg(to_jsonb(s) ORDER BY s.location_name,s.name),'[]')
-    FROM webos_inventory.regional_stock(f) s WHERE (s.sku,s.unit,s.expiry)=(t.sku,t.unit,t.expiry)
+    FROM webos_inventory.market_stock(f) s WHERE (s.sku,s.unit,s.expiry)=(t.sku,t.unit,t.expiry)
       AND (webos_inventory.read_native(f.subject,f.id,f.ordinal)#>>'{backup,data,settings,currency}')=t.currency
 $$;
 
@@ -268,17 +277,17 @@ BEGIN
     t:=webos_inventory.market_access(wanted,who,'buyer');
     IF t.business=team OR NOT webos_inventory.replenish_buyer(team,who) THEN
         RAISE EXCEPTION 'Sign for an independent buying business you manage' USING ERRCODE='42501'; END IF;
-    IF proof IS DISTINCT FROM t.digest THEN RAISE EXCEPTION 'Review the exact offered grade, pack and price' USING ERRCODE='WF409'; END IF;
+    IF proof IS DISTINCT FROM t.digest THEN RAISE EXCEPTION 'Review the exact offered grade, pack and price' USING ERRCODE='WM409'; END IF;
     SELECT * INTO a FROM webos_inventory.market_acceptance WHERE trade=wanted;
     IF FOUND THEN
         IF (a.business,a.book,a.product,a.location,(SELECT token FROM webos_exchange.revision_info WHERE revision=a.basis))
             IS DISTINCT FROM (team,project_id,product_id,location_id,expected) THEN
-            RAISE EXCEPTION 'The buyer already signed an original receiving stockroom' USING ERRCODE='WF409'; END IF;
+            RAISE EXCEPTION 'The buyer already signed an original receiving stockroom' USING ERRCODE='WM409'; END IF;
     ELSE
         f:=webos_inventory.wholesale_source(who,team,project_id,expected,'inventory/1-json-1');
         IF NOT EXISTS(SELECT FROM jsonb_array_elements(webos_inventory.market_targets(t,f)) s
             WHERE (s->>'product',s->>'location')=(product_id,location_id)) THEN
-            RAISE EXCEPTION 'Keep the same SKU, base unit, expiry tracking and currency at the receiving location' USING ERRCODE='WF409'; END IF;
+            RAISE EXCEPTION 'Keep the same SKU, base unit, expiry tracking and currency at the receiving location' USING ERRCODE='WM409'; END IF;
         PERFORM webos_teams.bind_app_project(team,f.id,expected,'inventory/1-json-1');
         INSERT INTO webos_inventory.market_acceptance(trade,business,buyer_name,book,basis,product,location)
             VALUES(wanted,team,webos_business.wallet_name('party:'||team),f.id,webos_exchange.reference(f.subject,f.id,f.ordinal),
@@ -305,13 +314,13 @@ BEGIN
     IF product.value IS NULL OR loc IS NULL OR (product.value->>'sku',product.value->>'unit',
         coalesce((product.value->>'trackExpiry')::boolean,false),doc#>>'{backup,data,settings,currency}')
         IS DISTINCT FROM (t.sku,t.unit,t.expiry,t.currency) THEN
-        RAISE EXCEPTION 'Keep the accepted SKU, base unit, location, expiry tracking and currency' USING ERRCODE='WF409'; END IF;
+        RAISE EXCEPTION 'Keep the accepted SKU, base unit, location, expiry tracking and currency' USING ERRCODE='WM409'; END IF;
     IF NOT receiving AND coalesce((product.value->'stock'->>location_key)::numeric,0)<amount THEN
-        RAISE EXCEPTION 'The original stockroom no longer holds the measured quantity' USING ERRCODE='WF409'; END IF;
+        RAISE EXCEPTION 'The original stockroom no longer holds the measured quantity' USING ERRCODE='WM409'; END IF;
     IF t.expiry AND NOT receiving THEN
         moved:=webos_inventory.branch_transfer_take_lots(product.value,location_key,amount);
         IF (SELECT sum((l->>'qty')::numeric) FROM jsonb_array_elements(moved) l) IS DISTINCT FROM amount THEN
-            RAISE EXCEPTION 'The original dated lots no longer cover the measured quantity' USING ERRCODE='WF409'; END IF;
+            RAISE EXCEPTION 'The original dated lots no longer cover the measured quantity' USING ERRCODE='WM409'; END IF;
     END IF;
     revised:=webos_inventory.apply_movement(product.value,location_key,delta,at_ms);
     IF receiving THEN
@@ -366,16 +375,16 @@ BEGIN
     measured_milli:=webos_inventory.units(measured_value,t.unit='each');
     IF accepted_value+rejected_value>t.offered_packs OR measured_milli::numeric<>accepted_value*t.pack_size::numeric
         OR (rejected_value=0) IS DISTINCT FROM (rejected_grade_value IS NULL) THEN
-        RAISE EXCEPTION 'Accepted weight must match the signed conversion and the pack counts must fit the offer' USING ERRCODE='WF409'; END IF;
+        RAISE EXCEPTION 'Accepted weight must match the signed conversion and the pack counts must fit the offer' USING ERRCODE='WM409'; END IF;
     SELECT * INTO prior FROM webos_inventory.market_receipt WHERE trade=wanted;
     IF FOUND THEN
         IF (prior.actor,prior.accepted,prior.rejected,prior.measured,prior.rejected_grade,prior.note)
             IS DISTINCT FROM (who,accepted_value,rejected_value,measured_milli,rejected_grade_value,observation) THEN
-            RAISE EXCEPTION 'This trade already has a different signed inspection' USING ERRCODE='WF409'; END IF;
+            RAISE EXCEPTION 'This trade already has a different signed inspection' USING ERRCODE='WM409'; END IF;
         RETURN webos_inventory.market_details(wanted);
     END IF;
     SELECT * INTO a FROM webos_inventory.market_acceptance WHERE trade=wanted;
-    IF a.trade IS NULL THEN RAISE EXCEPTION 'Both parties must agree before receiving the goods' USING ERRCODE='WF409'; END IF;
+    IF a.trade IS NULL THEN RAISE EXCEPTION 'Both parties must agree before receiving the goods' USING ERRCODE='WM409'; END IF;
     IF NOT webos_inventory.replenish_buyer(t.business,t.producer) OR NOT webos_inventory.replenish_buyer(a.business,t.buyer)
        OR NOT webos_inventory.market_buyer(t.business,t.buyer) THEN
         RAISE EXCEPTION 'Both trading accounts must still represent their original stockrooms' USING ERRCODE='42501'; END IF;
@@ -418,10 +427,10 @@ BEGIN
     PERFORM pg_advisory_xact_lock(4831,0);
     t:=webos_inventory.market_access(wanted,who,'producer');
     SELECT * INTO r FROM webos_inventory.market_receipt WHERE trade=wanted;
-    IF r.trade IS NULL OR r.accepted=0 THEN RAISE EXCEPTION 'Only the accepted packs can be invoiced' USING ERRCODE='WF409'; END IF;
+    IF r.trade IS NULL OR r.accepted=0 THEN RAISE EXCEPTION 'Only the accepted packs can be invoiced' USING ERRCODE='WM409'; END IF;
     SELECT * INTO b FROM webos_inventory.market_invoice WHERE trade=wanted;
     IF FOUND THEN
-        IF b.book<>project_id THEN RAISE EXCEPTION 'The invoice already belongs to its original book' USING ERRCODE='WF409'; END IF;
+        IF b.book<>project_id THEN RAISE EXCEPTION 'The invoice already belongs to its original book' USING ERRCODE='WM409'; END IF;
         RETURN webos_inventory.market_details(wanted);
     END IF;
     SELECT * INTO a FROM webos_inventory.market_acceptance WHERE trade=wanted;
@@ -430,14 +439,14 @@ BEGIN
     doc:=webos_invoice.read_native(f.subject,f.id,f.ordinal);
     IF EXISTS(SELECT FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=invoice_id
         OR d.body->>'number'=invoice_number OR d.body->>'reference'=webos_inventory.market_reference(wanted)) THEN
-        RAISE EXCEPTION 'The book already contains an invoice for this trade reference' USING ERRCODE='WF409'; END IF;
+        RAISE EXCEPTION 'The book already contains an invoice for this trade reference' USING ERRCODE='WM409'; END IF;
     client_id:='market-client-'||a.business;
     SELECT c INTO client FROM jsonb_array_elements(doc#>'{backup,clients}') c WHERE c->>'id'=client_id;
     IF client IS NULL THEN
         doc:=jsonb_set(doc,'{backup,clients}',(doc#>'{backup,clients}')||
             jsonb_build_array(jsonb_build_object('id',client_id,'name',a.buyer_name)));
     ELSIF client->>'deletedAt' IS NOT NULL OR client->>'name' IS DISTINCT FROM a.buyer_name THEN
-        RAISE EXCEPTION 'Restore the original buying contact before drafting this invoice' USING ERRCODE='WF409';
+        RAISE EXCEPTION 'Restore the original buying contact before drafting this invoice' USING ERRCODE='WM409';
     END IF;
     bill:=jsonb_build_object('id',invoice_id,'kind','invoice','status','draft','number',invoice_number,
         'clientId',client_id,'currency',t.currency,'issueDate',day,'dueDate',day+30,
@@ -447,7 +456,7 @@ BEGIN
         'items',jsonb_build_array(webos_inventory.market_invoice_line(t,r)),'payments','[]'::jsonb,
         'taxes','[]'::jsonb,'taxInclusive',false,'discountType','none','discountValue',0);
     IF (SELECT total FROM webos_invoice.amounts(bill)) IS DISTINCT FROM r.accepted*t.price THEN
-        RAISE EXCEPTION 'The draft must equal the accepted packs at the signed price' USING ERRCODE='WF409'; END IF;
+        RAISE EXCEPTION 'The draft must equal the accepted packs at the signed price' USING ERRCODE='WM409'; END IF;
     path:=ARRAY['backup','docs',extract(year FROM day)::integer::text];
     doc:=jsonb_set(doc,path,coalesce(doc#>path,'[]')||jsonb_build_array(bill));
     SELECT * INTO STRICT saved FROM webos_invoice.save_project(f.id,f.title,expected,convert_to(doc::text,'UTF8'));
@@ -482,7 +491,7 @@ BEGIN
             OR (SELECT total FROM webos_invoice.amounts(bill)) IS DISTINCT FROM r.accepted*t.price
             OR EXISTS(SELECT FROM webos_invoice.documents(doc) d WHERE d.body->>'id'<>b.invoice
                 AND (d.body->>'number'=b.number OR d.body->>'reference'=webos_inventory.market_reference(t.id)))
-        THEN RAISE EXCEPTION 'Keep the accepted grade, pack, buyer and amount on the market invoice' USING ERRCODE='WF409'; END IF;
+        THEN RAISE EXCEPTION 'Keep the accepted grade, pack, buyer and amount on the market invoice' USING ERRCODE='WM409'; END IF;
         IF (state='sent' AND b.issued IS NULL) OR (state='void' AND b.voided IS NULL) THEN
             rev:=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal);
             UPDATE webos_inventory.market_invoice SET issued=CASE WHEN state='sent' THEN rev ELSE issued END,
