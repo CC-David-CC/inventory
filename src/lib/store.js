@@ -2302,13 +2302,13 @@ class Store extends EventTarget {
   async #receiveOrderLines(id, arrived = [], { locationId } = {}) {
     const order = this.orderById(id);
     if (!order || !OPEN_ORDER_STATUSES.has(order.status)) throw new Error('Order not found');
-    if (order.mealPlanId) {
-      if (!this.locations.some(location => location.id === order.locationId)) throw new Error('The pantry on this order is unavailable.');
+    if (order.mealPlanId || order.addressed) {
+      if (!this.locations.some(location => location.id === order.locationId)) throw new Error('The destination on this order is unavailable.');
       locationId = order.locationId;
       if (order.lines.some(line => {
         const product = this.productById(line.productId);
         return product && normalizeUnit(product.unit) !== normalizeUnit(line.unit);
-      })) throw new Error('An ingredient unit changed. Review the order before receiving it.');
+      })) throw new Error('An item unit changed. Review the order before receiving it.');
     }
     const now = Date.now();
     const wanted = new Map((arrived || []).map((a) => [a.productId, Number(a.qty) || 0]));

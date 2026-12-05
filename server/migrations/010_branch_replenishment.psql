@@ -1,0 +1,415 @@
+BEGIN;
+
+CREATE TABLE webos_inventory.replenishment (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_business.workspace,
+    buyer text NOT NULL REFERENCES webos_identity.subject,
+    supplier text NOT NULL REFERENCES webos_identity.subject,
+    stock_origin bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    order_revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    offer uuid NOT NULL UNIQUE REFERENCES webos_exchange.offer,
+    forecast_sha text NOT NULL CHECK(forecast_sha ~ '^[0-9a-f]{64}$'),
+    forecast jsonb NOT NULL,
+    ordered_qty numeric NOT NULL CHECK(ordered_qty>0 AND ordered_qty=round(ordered_qty,3)),
+    price numeric NOT NULL CHECK(price>=0 AND price=round(price,2)),
+    quote_sha text NOT NULL CHECK(quote_sha ~ '^[0-9a-f]{64}$'),
+    status_note text NOT NULL CHECK(length(btrim(status_note)) BETWEEN 1 AND 600),
+    CHECK(buyer<>supplier)
+);
+CREATE INDEX replenishment_business ON webos_inventory.replenishment(business);
+CREATE INDEX replenishment_supplier ON webos_inventory.replenishment(supplier);
+CREATE TABLE webos_inventory.replenishment_confirmation (
+    purchase uuid PRIMARY KEY REFERENCES webos_inventory.replenishment,
+    request_id uuid NOT NULL UNIQUE,
+    signed_by text NOT NULL REFERENCES webos_identity.subject,
+    confirmed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+ALTER TABLE webos_inventory.replenishment ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.replenishment_confirmation ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_inventory.replenish_actor(action text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(action);
+BEGIN
+    IF NOT webos_files.app_available_to('inventory',who) THEN
+        RAISE EXCEPTION 'Inventory unavailable' USING ERRCODE='42501';
+    END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_inventory.replenish_buyer(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_business.workspace b JOIN webos_teams.member m USING(business)
+              WHERE (b.business,m.subject,m.role)=(team,who,'manager'))
+       AND (webos_business.owns(team,who) OR webos_business.allowed(team,team,who,'manage'))
+$$;
+
+CREATE FUNCTION webos_inventory.replenish_supplier(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_business.affiliation a JOIN webos_identity.account u ON u.subject=a.person AND NOT u.disabled
+        WHERE (a.business,a.person,a.relationship)=(team,who,'supplier') AND a.until_at IS NULL)
+      AND webos_files.app_available_to('inventory',who) AND webos_files.app_available_to('records',who)
+$$;
+
+CREATE FUNCTION webos_inventory.replenish_book(team uuid,who text,item_id uuid,expected text)
+RETURNS webos_files.current_app_project LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE source webos_files.current_app_project;
+BEGIN
+    IF NOT webos_inventory.replenish_buyer(team,who) THEN
+        RAISE EXCEPTION 'A business stockroom manager is required' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO source FROM webos_files.current_app_project p WHERE (p.subject,p.id,p.codec)=(who,item_id,'inventory/1-json-1');
+    IF source.id IS NULL OR source.id::text||'.'||source.ordinal IS DISTINCT FROM expected OR EXISTS(
+           SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(who,item_id) AND p.business<>team)
+       OR EXISTS(SELECT FROM webos_teams.working_copy c WHERE (c.worker,c.item)=(who,item_id)) THEN
+        RAISE EXCEPTION 'Reopen the current original stockroom' USING ERRCODE='WF409';
+    END IF;
+    RETURN source;
+END $$;
+
+CREATE FUNCTION webos_inventory.replenish_sources(m jsonb) RETURNS SETOF jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT x FROM jsonb_array_elements(CASE WHEN jsonb_typeof(m->'sources')='array' THEN m->'sources' ELSE '[]' END) x
+    UNION ALL
+    SELECT jsonb_build_object('supplierId',m->>'supplierId')
+    WHERE nullif(m->>'supplierId','') IS NOT NULL AND NOT EXISTS(
+        SELECT FROM jsonb_array_elements(CASE WHEN jsonb_typeof(m->'sources')='array' THEN m->'sources' ELSE '[]' END) x
+        WHERE nullif(x->>'supplierId','') IS NOT NULL)
+$$;
+
+CREATE FUNCTION webos_inventory.replenish_day(order_row jsonb,vendor jsonb,today date,zone text) RETURNS date
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE direct text:=order_row->>'expectedDate'; at_ms text:=coalesce(order_row->>'orderedAt',order_row->>'createdAt');
+    lead text:=vendor->>'leadTimeDays';
+BEGIN
+    IF direct ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND pg_input_is_valid(direct,'date') THEN
+        RETURN direct::date;
+    END IF;
+    IF lead ~ '^[0-9]{1,3}$' AND lead::int BETWEEN 1 AND 365 AND at_ms ~ '^[0-9]{1,15}$' THEN
+        RETURN (to_timestamp(at_ms::double precision/1000) AT TIME ZONE zone)::date+lead::int;
+    END IF;
+    RETURN NULL;
+END $$;
+
+CREATE FUNCTION webos_inventory.replenish_math(team uuid,stock_item uuid,who text,doc jsonb,loc_id text,product_id text,
+    supplier_id text,window_days integer,safety_days integer) RETURNS jsonb
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE data jsonb:=doc#>'{backup,data}'; product jsonb; location_row jsonb; store_supplier jsonb; source jsonb;
+    zone_name text; today date; lookback date; first_day date; span int; lead int; eta date; sold numeric; per_day numeric;
+    hand numeric; low numeric; step numeric; pack numeric; price numeric; needed numeric; target numeric;
+    current_unit text; orders jsonb; cover numeric; later numeric; outstanding numeric; pending numeric;
+    sales jsonb; rows jsonb; result jsonb;
+BEGIN
+    SELECT x INTO product FROM jsonb_array_elements(data->'products') x WHERE x->>'id'=product_id AND x->>'archived' IS DISTINCT FROM 'true'
+        AND nullif(x->>'kit','') IS NULL;
+    SELECT x INTO location_row FROM jsonb_array_elements(data->'locations') x WHERE x->>'id'=loc_id;
+    SELECT x INTO store_supplier FROM jsonb_array_elements(data->'suppliers') x WHERE x->>'id'=supplier_id;
+    SELECT x INTO source FROM webos_inventory.replenish_sources(product) x WHERE x->>'supplierId'=supplier_id;
+    IF product IS NULL OR location_row IS NULL OR store_supplier IS NULL OR source IS NULL THEN
+        RAISE EXCEPTION 'Choose a stock product, destination and recorded source' USING ERRCODE='WF409';
+    END IF;
+    current_unit:=product->>'unit';
+    step:=CASE WHEN current_unit='each' THEN 1 ELSE .001 END;
+    pack:=greatest(step,coalesce((source->>'packSize')::numeric,0),(CASE WHEN coalesce((source->>'packSize')::numeric,0)=0
+                 THEN coalesce((product->>'packSize')::numeric,0) ELSE 0 END));
+    PERFORM webos_inventory.units(to_jsonb(pack),step=1);
+    price:=(source->>'price')::numeric;
+    IF price IS NOT NULL AND (price<0 OR price<>round(price,2) OR price>90071992547409) THEN
+        RAISE EXCEPTION 'Correct the saved supplier unit price' USING ERRCODE='22023';
+    END IF;
+    lead:=greatest(0,coalesce(nullif((source->>'leadTimeDays')::int,0),(store_supplier->>'leadTimeDays')::int,0));
+    IF lead NOT BETWEEN 0 AND 365 THEN RAISE EXCEPTION 'Correct the saved supplier lead time' USING ERRCODE='22023'; END IF;
+    SELECT coalesce(nullif(location_row->>'timeZone',''),min(t.zone),'UTC') INTO zone_name
+    FROM webos_inventory.till_route route JOIN webos_pos.till t USING(route)
+    JOIN webos_teams.project p ON (p.business,p.project)=(route.business,route.destination)
+    WHERE (route.business,route.location,p.owner_subject,p.item)=(team,loc_id,who,stock_item);
+    today:=(statement_timestamp() AT TIME ZONE zone_name)::date;
+    eta:=today+lead;
+    lookback:=today-(window_days-1);
+    WITH matched AS MATERIALIZED (
+        SELECT r.route,m.sku
+        FROM webos_inventory.till_route r JOIN webos_teams.project p ON (p.business,p.project)=(r.business,r.destination)
+        JOIN webos_inventory.till_product m ON m.route=r.route
+        WHERE (r.business,r.location,p.owner_subject,p.item,m.product)=(team,loc_id,who,stock_item,product_id)
+    ), events AS MATERIALIZED (
+        SELECT e.id,e.day,e.source_key,l.quantity,accepted.token,d.ordinal AS stock_edition
+        FROM matched m JOIN webos_pos.stock_event e USING(route)
+        JOIN webos_pos.stock_line l ON (l.event,l.sku)=(e.id,m.sku)
+        JOIN webos_pos.acceptance a ON (a.route,a.source_key)=(e.route,e.source_key)
+        JOIN webos_exchange.revision_info accepted ON accepted.revision=a.revision
+        LEFT JOIN webos_inventory.delivery d ON d.event=e.id
+    )
+    SELECT min(e.day),coalesce(sum(-e.quantity) FILTER(WHERE e.day BETWEEN lookback AND today AND e.stock_edition IS NOT NULL),0),
+        coalesce(jsonb_agg(jsonb_build_object('sale',e.source_key,'day',e.day,'out',trim_scale(-e.quantity)::text,
+            'receiptRevision',e.token,'inventoryEdition',e.stock_edition) ORDER BY e.day,e.source_key,e.id)
+             FILTER(WHERE e.day BETWEEN lookback AND today AND e.stock_edition IS NOT NULL),'[]'::jsonb),
+        count(*) FILTER(WHERE e.stock_edition IS NULL)
+    INTO first_day,sold,sales,pending
+    FROM events e;
+    IF pending>0 THEN RAISE EXCEPTION 'Post pending till stock movements before using this forecast' USING ERRCODE='WF409'; END IF;
+    span:=CASE WHEN first_day IS NULL OR first_day>today THEN 0 ELSE today-greatest(first_day,lookback)+1 END;
+    sold:=greatest(sold,0);
+    per_day:=CASE WHEN span>=7 THEN sold/span ELSE NULL END;
+    SELECT coalesce(jsonb_agg(o.details ORDER BY o.eta NULLS LAST,o.id),'[]'),coalesce(sum(o.qty) FILTER(WHERE o.eta<=eta),0),
+        coalesce(sum(o.qty) FILTER(WHERE o.eta IS NULL OR o.eta>eta),0),coalesce(sum(o.qty),0)
+    INTO rows,cover,later,outstanding
+    FROM (
+        SELECT po->>'id' AS id,open_order.eta,open_order.qty,
+            jsonb_build_object('id',po->>'id','reference',po->>'reference','remaining',trim_scale(open_order.qty)::text,
+                'due',open_order.eta,'confirmation',CASE WHEN signed.id IS NULL THEN 'existing'
+                WHEN ack.purchase IS NULL THEN 'pending' ELSE 'confirmed' END) AS details
+        FROM jsonb_array_elements(data->'orders') po
+        CROSS JOIN LATERAL jsonb_array_elements(po->'lines') l
+        LEFT JOIN LATERAL (SELECT x FROM jsonb_array_elements(data->'suppliers') x WHERE x->>'id'=po->>'supplierId') vendor ON true
+        LEFT JOIN webos_inventory.replenishment signed ON signed.id::text=po->>'id'
+        LEFT JOIN webos_inventory.replenishment_confirmation ack ON ack.purchase=signed.id
+        CROSS JOIN LATERAL (SELECT webos_inventory.replenish_day(po,vendor.x,today,zone_name) AS eta,
+              greatest(0,(l->>'qty')::numeric-coalesce((l->>'received')::numeric,0)) AS qty) open_order
+        WHERE coalesce(po->>'status','ordered') IN ('ordered','partial') AND l->>'productId'=product_id
+          AND coalesce(nullif(l->>'locationId',''),nullif(po->>'locationId',''),product->>'locationId')=loc_id
+          AND open_order.qty>0
+    ) o;
+    hand:=coalesce((product#>>ARRAY['stock',loc_id])::numeric,0);
+    low:=coalesce((product->>'lowStock')::numeric,(data#>>'{settings,defaultLowStock}')::numeric,0);
+    target:=CASE WHEN per_day>0 THEN greatest(per_day*(lead+safety_days),low)
+                 WHEN hand+cover<low THEN low ELSE 0 END;
+    needed:=ceil(greatest(0,target-hand-cover)/pack)*pack;
+    result:=jsonb_build_object(
+        'business',team,'product',product_id,'name',product->>'name','sku',product->>'sku','unit',current_unit,
+        'location',loc_id,'destination',location_row->>'name','supplier',supplier_id,'supplierName',store_supplier->>'name',
+        'supplierCode',coalesce(source->>'code',''),'currency',data#>>'{settings,currency}','unitPrice',price,
+        'pack',trim_scale(pack)::text,'asOf',today,'window',window_days,'days',span,'leadDays',lead,'safetyDays',safety_days,
+        'sold',trim_scale(sold)::text,'rate',CASE WHEN per_day IS NOT NULL THEN trim_scale(round(per_day,6))::text END,
+        'target',trim_scale(round(target,6))::text,'onHand',trim_scale(hand)::text,'dueBy',trim_scale(cover)::text,
+        'dueLater',trim_scale(later)::text,'outstanding',trim_scale(outstanding)::text,'promised',eta,
+        'suggested',trim_scale(needed)::text,'sales',sales,'orders',rows);
+    RETURN result||jsonb_build_object('digest',encode(sha256(convert_to(result::text,'UTF8')),'hex'));
+END $$;
+
+CREATE FUNCTION webos_inventory.replenish_access(target uuid,who text) RETURNS webos_inventory.replenishment
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE r webos_inventory.replenishment;
+BEGIN
+    SELECT * INTO r FROM webos_inventory.replenishment WHERE id=target;
+    IF r.id IS NULL OR NOT ((who=r.buyer AND webos_inventory.replenish_buyer(r.business,who))
+        OR (who=r.supplier AND webos_inventory.replenish_supplier(r.business,who))) THEN
+        RAISE EXCEPTION 'This purchase is available to its buyer and addressed supplier' USING ERRCODE='42501';
+    END IF;
+    RETURN r;
+END $$;
+
+CREATE FUNCTION webos_inventory.replenish_terms(forecast jsonb,target uuid,ordered numeric,price numeric) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT (forecast-ARRAY['sales','orders','digest','business','product','supplier','location','rate','sold','target',
+        'onHand','days','window','leadDays','safetyDays','asOf','dueBy','dueLater','outstanding','suggested','unitPrice'])
+        ||jsonb_build_object('reference','PO-'||(forecast->>'asOf')||'-'||upper(substr(target::text,1,8)),
+            'quantity',trim_scale(ordered)::text,'unitPrice',trim_scale(price)::text,
+            'total',trim_scale(round(ordered*price,2))::text);
+$$;
+
+CREATE FUNCTION webos_inventory.replenish_purchase(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); r webos_inventory.replenishment;
+BEGIN
+    r:=webos_inventory.replenish_access(target,who);
+    RETURN (SELECT jsonb_build_object('id',r.id,'businessName',b.name,'terms',webos_inventory.replenish_terms(r.forecast,r.id,r.ordered_qty,r.price),
+        'digest',r.quote_sha,'buyer',who=r.buyer,'document',r.offer,'delivered',received.offer IS NOT NULL,
+        'confirmedAt',c.confirmed_at,'signedBy',a.username,'forecast',CASE WHEN who=r.buyer THEN r.forecast END,
+        'stockroomRevision',CASE WHEN who=r.buyer THEN v.item::text||'.'||v.ordinal END,
+        'buyerNote',CASE WHEN who=r.buyer THEN r.status_note END)
+        FROM webos_teams.business b JOIN webos_exchange.file_revision v ON v.revision=r.order_revision
+        LEFT JOIN webos_exchange.acceptance received ON received.offer=r.offer
+        LEFT JOIN webos_inventory.replenishment_confirmation c ON c.purchase=r.id
+        LEFT JOIN webos_identity.account a ON a.subject=c.signed_by
+        WHERE b.id=r.business);
+END $$;
+
+CREATE FUNCTION webos_inventory.replenish_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read');
+BEGIN
+    RETURN jsonb_build_object(
+      'businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name) ORDER BY b.name),'[]')
+                    FROM webos_teams.business b WHERE webos_inventory.replenish_buyer(b.id,who)),
+      'purchases',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',r.id,'name',r.forecast->>'name','destination',r.forecast->>'destination',
+            'reference','PO-'||(r.forecast->>'asOf')||'-'||upper(substr(r.id::text,1,8)),
+            'buyer',r.buyer=who,'confirmed',c.purchase IS NOT NULL) ORDER BY o.issued_at DESC,r.id),'[]')
+        FROM webos_inventory.replenishment r JOIN webos_exchange.offer o ON o.id=r.offer
+        LEFT JOIN webos_inventory.replenishment_confirmation c ON c.purchase=r.id
+        WHERE (r.buyer=who AND webos_inventory.replenish_buyer(r.business,who))
+             OR (r.supplier=who AND webos_inventory.replenish_supplier(r.business,who))));
+END $$;
+
+CREATE FUNCTION webos_inventory.replenish_options(team uuid,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); f webos_files.current_app_project; data jsonb;
+BEGIN
+    f:=webos_inventory.replenish_book(team,who,item_id,expected);
+    data:=webos_inventory.read_native(who,f.id,f.ordinal)#>'{backup,data}';
+    RETURN jsonb_build_object('locations',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',l->>'id','name',l->>'name')
+         ORDER BY l->>'name'),'[]') FROM jsonb_array_elements(data->'locations') l),
+      'items',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',p->>'id','name',p->>'name','sku',p->>'sku',
+         'vendors',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',s->>'id','name',s->>'name') ORDER BY s->>'name'),'[]')
+              FROM webos_inventory.replenish_sources(p) x
+              JOIN LATERAL jsonb_array_elements(data->'suppliers') s ON s->>'id'=x->>'supplierId'))
+         ORDER BY p->>'name'),'[]') FROM jsonb_array_elements(data->'products') p
+         WHERE p->>'archived' IS DISTINCT FROM 'true' AND nullif(p->>'kit','') IS NULL),
+      'suppliers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+        FROM webos_identity.account a
+        WHERE a.subject<>who AND webos_inventory.replenish_supplier(team,a.subject)));
+END $$;
+
+CREATE FUNCTION webos_inventory.replenish_review(team uuid,item_id uuid,expected text,loc_id text,product_id text,
+    supplier_id text,window_days int,safety_days int) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); f webos_files.current_app_project;
+BEGIN
+    f:=webos_inventory.replenish_book(team,who,item_id,expected);
+    RETURN webos_inventory.replenish_math(team,item_id,who,webos_inventory.read_native(who,f.id,f.ordinal),
+        loc_id,product_id,supplier_id,window_days,safety_days);
+END $$;
+
+CREATE FUNCTION webos_inventory.replenish_csv_cell(value text) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT '"'||replace(CASE WHEN value ~ '^[[:space:]]*[=+@-]' THEN chr(39)||value ELSE coalesce(value,'') END,'"','""')||'"';
+$$;
+
+CREATE FUNCTION webos_inventory.replenish_send(target uuid,team uuid,item_id uuid,expected text,loc_id text,product_id text,
+    supplier_id text,window_days int,safety_days int,supplier_account text,reviewed text,ordered numeric,unit_price numeric,buyer_note text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); f webos_files.current_app_project;
+    prior webos_inventory.replenishment; doc jsonb; review jsonb; terms jsonb; quote text; order_row jsonb;
+    site_path constant text[]:=ARRAY['backup','data','orders']; saved record; origin bigint; order_ref bigint;
+    csv_file record; content bytea; filename text; edition text; issued jsonb;
+    now_ms bigint:=floor(extract(epoch FROM clock_timestamp())*1000)::bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_inventory.replenish_buyer(team,who) THEN
+        RAISE EXCEPTION 'Only the stockroom buyer can send this purchase' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO prior FROM webos_inventory.replenishment WHERE id=target;
+    IF FOUND THEN
+        IF (prior.business,prior.buyer,prior.supplier,prior.forecast_sha,prior.ordered_qty,prior.price,prior.status_note,
+            prior.forecast->>'location',prior.forecast->>'product',prior.forecast->>'supplier',(prior.forecast->>'window')::int,
+            (prior.forecast->>'safetyDays')::int)
+            IS DISTINCT FROM (team,who,supplier_account,reviewed,ordered,unit_price,buyer_note,loc_id,product_id,
+                             supplier_id,window_days,safety_days)
+           OR NOT EXISTS(SELECT FROM webos_exchange.file_revision r WHERE r.revision=prior.stock_origin AND
+               (r.item,r.item::text||'.'||r.ordinal)=(item_id,expected)) THEN
+            RAISE EXCEPTION 'That purchase reference already has different terms' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_inventory.replenish_purchase(target);
+    END IF;
+    IF supplier_account=who OR NOT webos_inventory.replenish_supplier(team,supplier_account) THEN
+        RAISE EXCEPTION 'Choose a current supplier account for the business' USING ERRCODE='42501';
+    END IF;
+    PERFORM webos_records.exchange_actor();
+    f:=webos_inventory.replenish_book(team,who,item_id,expected);
+    doc:=webos_inventory.read_native(who,f.id,f.ordinal);
+    review:=webos_inventory.replenish_math(team,item_id,who,doc,loc_id,product_id,supplier_id,window_days,safety_days);
+    IF review->>'digest' IS DISTINCT FROM reviewed THEN
+        RAISE EXCEPTION 'Recalculate the forecast from the current sales and orders' USING ERRCODE='WF409';
+    END IF;
+    PERFORM webos_inventory.units(to_jsonb(ordered),review->>'unit'='each');
+    IF ordered<=0 OR mod(ordered,(review->>'pack')::numeric)<>0 OR unit_price<0 OR round(unit_price,2)<>unit_price
+        OR unit_price>90071992547409 OR ordered*unit_price>90071992547409 THEN
+        RAISE EXCEPTION 'Choose whole supplier packs and an exact currency price' USING ERRCODE='22023';
+    END IF;
+    terms:=webos_inventory.replenish_terms(review,target,ordered,unit_price);
+    quote:=encode(sha256(convert_to(terms::text,'UTF8')),'hex');
+    order_row:=jsonb_build_object('id',target,'supplierId',supplier_id,'supplierName',review->>'supplierName',
+        'reference',terms->>'reference','status','ordered','locationId',loc_id,'expectedDate',review->>'promised','addressed',true,
+        'currency',review->>'currency','createdAt',now_ms,'orderedAt',now_ms,'receivedAt',NULL,'lines',jsonb_build_array(jsonb_build_object(
+            'productId',product_id,'name',review->>'name','sku',review->>'sku','code',review->>'supplierCode',
+            'unit',review->>'unit','qty',ordered,'received',0,'price',unit_price)));
+    IF EXISTS(SELECT FROM jsonb_array_elements(doc#>site_path) po WHERE po->>'id'=target::text OR po->>'reference'=terms->>'reference') THEN
+        RAISE EXCEPTION 'That purchase reference is already in the stockroom' USING ERRCODE='WF409';
+    END IF;
+    origin:=webos_exchange.reference(who,f.id,f.ordinal);
+    doc:=jsonb_set(doc,site_path,jsonb_build_array(order_row)||(doc#>site_path),false);
+    SELECT * INTO STRICT saved FROM webos_inventory.save_project(f.id,f.title,expected,convert_to(doc::text,'UTF8'));
+    order_ref:=webos_exchange.reference(who,f.id,split_part(saved.revision,'.',2)::bigint);
+    filename:='Purchase order '||(terms->>'reference')||'.csv';
+    SELECT convert_to('Field,Value'||E'\r\n'||string_agg(webos_inventory.replenish_csv_cell(label)||','||
+        webos_inventory.replenish_csv_cell(terms->>key),E'\r\n' ORDER BY pos)||E'\r\n','UTF8') INTO content
+    FROM (VALUES (1,'Reference','reference'),(2,'Destination','destination'),(3,'Supplier','supplierName'),(4,'Item','name'),
+        (5,'SKU','sku'),(6,'Supplier code','supplierCode'),(7,'Quantity','quantity'),(8,'Unit','unit'),
+        (9,'Unit price','unitPrice'),(10,'Currency','currency'),(11,'Total','total'),(12,'Requested delivery','promised')) rows(pos,label,key);
+    SELECT * INTO STRICT csv_file FROM webos_files.accept_file(ARRAY[filename],NULL,content,encode(sha256(content),'hex'),NULL);
+    edition:=csv_file.id::text||'.'||csv_file.ordinal;
+    issued:=webos_exchange.issue('records',target,supplier_account,terms->>'reference',ARRAY[filename],edition,
+        jsonb_build_array(jsonb_build_object('path',jsonb_build_array(filename),'revision',edition)));
+    INSERT INTO webos_inventory.replenishment(id,business,buyer,supplier,stock_origin,order_revision,offer,
+        forecast_sha,forecast,ordered_qty,price,quote_sha,status_note)
+      VALUES(target,team,who,supplier_account,origin,order_ref,(issued->>'id')::uuid,reviewed,review,ordered,unit_price,quote,buyer_note);
+    RETURN webos_inventory.replenish_purchase(target);
+END $$;
+
+CREATE FUNCTION webos_inventory.replenish_confirm(purchase_id uuid,target uuid,quote text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); r webos_inventory.replenishment;
+    prior webos_inventory.replenishment_confirmation; f webos_files.current_app_project;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    r:=webos_inventory.replenish_access(purchase_id,who);
+    IF r.supplier<>who THEN RAISE EXCEPTION 'The addressed supplier must sign' USING ERRCODE='42501'; END IF;
+    IF r.quote_sha IS DISTINCT FROM quote THEN RAISE EXCEPTION 'Review the exact order terms again' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO prior FROM webos_inventory.replenishment_confirmation WHERE purchase=r.id;
+    IF FOUND THEN RETURN webos_inventory.replenish_purchase(r.id); END IF;
+    IF NOT EXISTS(SELECT FROM webos_exchange.acceptance a WHERE a.offer=r.offer)
+      OR NOT EXISTS(SELECT FROM webos_exchange.received_file x WHERE x.offer=r.offer) THEN
+        RAISE EXCEPTION 'Accept and save the addressed purchase order in Records before signing' USING ERRCODE='WF409';
+    END IF;
+    SELECT p.* INTO f FROM webos_files.current_app_project p JOIN webos_exchange.file_revision v
+      ON (p.subject,p.id)=(v.owner_subject,v.item) WHERE v.revision=r.order_revision;
+    IF f.id IS NULL OR NOT EXISTS(SELECT FROM jsonb_array_elements(
+          webos_inventory.read_native(f.subject,f.id,f.ordinal)#>'{backup,data,orders}') o
+          WHERE o->>'id'=r.id::text AND o->>'status' IN ('ordered','partial','received')) THEN
+        RAISE EXCEPTION 'The purchaser closed this order before confirmation' USING ERRCODE='WF409';
+    END IF;
+    INSERT INTO webos_inventory.replenishment_confirmation(purchase,request_id,signed_by) VALUES(r.id,target,who);
+    RETURN webos_inventory.replenish_purchase(r.id);
+END $$;
+
+CREATE FUNCTION webos_inventory.replenish_keep_terms() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE doc jsonb;
+BEGIN
+    IF NEW.codec IS DISTINCT FROM 'inventory/1-json-1' OR NOT EXISTS(
+        SELECT FROM webos_inventory.replenishment r JOIN webos_exchange.file_revision f ON f.revision=r.order_revision
+        WHERE (f.owner_subject,f.item)=(NEW.subject,NEW.id)) THEN
+        RETURN NEW;
+    END IF;
+    doc:=webos_inventory.read_native(NEW.subject,NEW.id,NEW.ordinal)#>'{backup,data,orders}';
+    IF EXISTS(SELECT FROM webos_inventory.replenishment r JOIN webos_exchange.file_revision f ON f.revision=r.order_revision
+        WHERE (f.owner_subject,f.item)=(NEW.subject,NEW.id)
+          AND NOT EXISTS(SELECT FROM jsonb_array_elements(doc) po CROSS JOIN LATERAL jsonb_array_elements(po->'lines') l
+            WHERE po->>'id'=r.id::text
+              AND (po->>'reference',po->>'supplierId',po->>'locationId',po->>'expectedDate',po->>'currency',po->>'addressed',
+                   l->>'productId',l->>'unit',(l->>'qty')::numeric,(l->>'price')::numeric)
+                  =(webos_inventory.replenish_terms(r.forecast,r.id,r.ordered_qty,r.price)->>'reference',
+                    r.forecast->>'supplier',r.forecast->>'location',r.forecast->>'promised',r.forecast->>'currency','true',
+                    r.forecast->>'product',r.forecast->>'unit',r.ordered_qty,r.price)
+              AND jsonb_array_length(po->'lines')=1)) THEN
+        RAISE EXCEPTION 'Addressed purchase terms must remain attached to the original order' USING ERRCODE='WF409';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER z_inventory_replenishment_terms AFTER INSERT ON webos_files.revision
+FOR EACH ROW EXECUTE FUNCTION webos_inventory.replenish_keep_terms();
+
+REVOKE ALL ON FUNCTION webos_inventory.replenish_actor(text),webos_inventory.replenish_buyer(uuid,text),
+    webos_inventory.replenish_supplier(uuid,text),webos_inventory.replenish_book(uuid,text,uuid,text),
+    webos_inventory.replenish_sources(jsonb),webos_inventory.replenish_day(jsonb,jsonb,date,text),
+    webos_inventory.replenish_math(uuid,uuid,text,jsonb,text,text,text,int,int),
+    webos_inventory.replenish_access(uuid,text),webos_inventory.replenish_terms(jsonb,uuid,numeric,numeric),
+    webos_inventory.replenish_csv_cell(text),webos_inventory.replenish_keep_terms(),
+    webos_inventory.replenish_purchase(uuid),webos_inventory.replenish_list(),
+    webos_inventory.replenish_options(uuid,uuid,text),webos_inventory.replenish_review(uuid,uuid,text,text,text,text,int,int),
+    webos_inventory.replenish_send(uuid,uuid,uuid,text,text,text,text,int,int,text,text,numeric,numeric,text),
+    webos_inventory.replenish_confirm(uuid,uuid,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_inventory.replenish_purchase(uuid),webos_inventory.replenish_list(),
+    webos_inventory.replenish_options(uuid,uuid,text),webos_inventory.replenish_review(uuid,uuid,text,text,text,text,int,int),
+    webos_inventory.replenish_send(uuid,uuid,uuid,text,text,text,text,int,int,text,text,numeric,numeric,text),
+    webos_inventory.replenish_confirm(uuid,uuid,text) TO :"files_role";
+COMMIT;

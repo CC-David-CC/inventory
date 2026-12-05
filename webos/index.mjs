@@ -19,8 +19,12 @@ export function mount(host) {
     installCommunityPrograms(view,context,controller.signal,host,'supplies');
     const {installTeamProjects} = await import('./team-projects.mjs');
     const {installStockPosting} = await import('./native/stock-posting.mjs');
+    const {installReplenishment} = await import('./native/replenishment.mjs');
     await installTeamProjects(view,context,controller.signal,manifest);
-    if (context.valid() && !controller.signal.aborted) installStockPosting(view,context,controller.signal);
+    if (context.valid() && !controller.signal.aborted) {
+      installStockPosting(view,context,controller.signal);
+      installReplenishment(view,host,context,controller.signal);
+    }
   }).catch(error => {
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Stock posting unavailable.',error.message);
   });

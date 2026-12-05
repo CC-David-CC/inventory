@@ -334,6 +334,7 @@ export function reorderView() {
 
   /** "expected ~Aug 10", from the supplier's usual lead time. */
   function expectedNote(order) {
+    if (order.addressed && order.expectedDate) return 'delivery '+order.expectedDate+' · '+store.locationName(order.locationId);
     const days = Number(store.supplierById(order.supplierId)?.leadTimeDays) || 0;
     if (!days || !order.orderedAt) return null;
     // Calendar arithmetic, not orderedAt + days × 24h: the hour the

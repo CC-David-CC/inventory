@@ -1,5 +1,6 @@
 """Authorize Inventory through the existing signed WebOS Files principal."""
 import base64
+from decimal import Decimal
 import re
 from uuid import UUID
 
@@ -12,6 +13,17 @@ PROJECT_FIELDS = {
     'project-list': ('after',),
     'project-open': ('project', 'expectedRevision'),
     'project-save': ('project', 'title', 'expectedRevision', 'data'),
+}
+
+REPLENISH_SOURCE = ('business','project','revision')
+REPLENISH_CHOICE = (*REPLENISH_SOURCE,'location','product','supplier','window','safety')
+REPLENISH_FIELDS = {
+    'replenish-list': (),
+    'replenish-purchase': ('purchase',),
+    'replenish-options': REPLENISH_SOURCE,
+    'replenish-review': REPLENISH_CHOICE,
+    'replenish-send': ('target',*REPLENISH_CHOICE,'supplierAccount','digest','quantity','unitPrice','note'),
+    'replenish-confirm': ('purchase','target','digest'),
 }
 
 
@@ -73,6 +85,44 @@ def project_request(store, principal, request):
 
 
 
+def replenish_value(request, field):
+    value = request[field]
+    if field in ('business','project','target','purchase'):
+        return UUID(identifier(value))
+    if field == 'revision':
+        project_revision(identifier(request['project']),value)
+        return value
+    if field in ('location','product','supplier') and isinstance(value,str) and '\x00' not in value and 1 <= len(value.encode()) <= 240:
+        return value
+    if field == 'supplierAccount' and isinstance(value,str) and value.startswith('user:'):
+        identifier(value[5:])
+        return value
+    if field == 'window' and type(value) is int and value in (7,14,30):
+        return value
+    if field == 'safety' and type(value) is int and 0 <= value <= 90:
+        return value
+    if field == 'digest' and isinstance(value,str) and re.fullmatch(r'[a-f0-9]{64}',value):
+        return value
+    if field in ('quantity','unitPrice') and isinstance(value,str):
+        places = 3 if field == 'quantity' else 2
+        if re.fullmatch(r'(0|[1-9][0-9]{0,13})(\.[0-9]{1,'+str(places)+r'})?',value):
+            return Decimal(value)
+    if field == 'note' and isinstance(value,str) and '\x00' not in value and 1 <= len(value.strip()) <= 600:
+        return value.strip()
+    raise Denied('Review the branch replenishment form')
+
+
+def replenish_request(store, principal, request):
+    operation = request['operation']
+    fields = REPLENISH_FIELDS[operation]
+    exact(request,('resource','operation',*fields))
+    args = tuple(replenish_value(request,field) for field in fields)
+    statement = 'SELECT webos_inventory.'+operation.replace('-','_')+'('+','.join('%s' for _ in fields)+')'
+    transaction = store.mutation if operation in ('replenish-send','replenish-confirm') else store.tree
+    with transaction(principal) as db:
+        return db.execute(statement,args).fetchone()[0]
+
+
 def dispatch(store, principal, request):
     if principal.kind != 'registered' or request.get('resource') != 'inventory':
         raise Denied('Sign in for managed stockrooms')
@@ -81,6 +131,8 @@ def dispatch(store, principal, request):
         raise Denied('Unknown Inventory command')
     if operation in PROJECT_FIELDS:
         return project_request(store,principal,request)
+    if operation in REPLENISH_FIELDS:
+        return replenish_request(store,principal,request)
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:
         result = dispatch_project(store,principal,request,app='inventory',catalog_projects=True)
         if operation == 'team-app-submit':

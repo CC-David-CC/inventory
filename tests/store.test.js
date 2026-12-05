@@ -2254,6 +2254,15 @@ describe('purchase orders', () => {
     expect(store.productById(a.id).stock[shop.id]).toBe(3);
   });
 
+  it('receives an addressed order into its saved destination', async () => {
+    const { sup, loc, a } = await setup();
+    const shop = await store.addLocation({ name: 'Destination' });
+    const order = await store.placeOrder({ supplierId: sup.id, lines: [{ productId: a.id, qty: 3 }] });
+    Object.assign(order, { addressed: true, locationId: shop.id });
+    await store.receiveOrder(order.id, { locationId: loc.id });
+    expect(store.productById(a.id).stock).toEqual({ [loc.id]: 1, [shop.id]: 3 });
+  });
+
   it('skips lines whose product is gone, without failing the delivery', async () => {
     const { sup, a, b } = await setup();
     const order = await store.placeOrder({ supplierId: sup.id, lines: [{ productId: a.id, qty: 5 }, { productId: b.id, qty: 1 }] });
