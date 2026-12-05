@@ -1,0 +1,630 @@
+BEGIN;
+
+CREATE TABLE webos_inventory.regional_shipment (
+    id uuid PRIMARY KEY,
+    seller_business uuid NOT NULL REFERENCES webos_teams.business,
+    seller text NOT NULL REFERENCES webos_identity.subject,
+    buyer text NOT NULL REFERENCES webos_identity.subject,
+    carrier text NOT NULL REFERENCES webos_identity.subject,
+    origin_office text NOT NULL REFERENCES webos_identity.subject,
+    destination_office text NOT NULL REFERENCES webos_identity.subject,
+    origin_region text NOT NULL,
+    destination_region text NOT NULL,
+    origin_location text NOT NULL,
+    origin_name text NOT NULL,
+    destination_name text NOT NULL,
+    contract_revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    contract text NOT NULL,
+    contract_title text NOT NULL,
+    document text NOT NULL,
+    pdf_digest text NOT NULL REFERENCES webos_files.content,
+    terms_digest text NOT NULL,
+    seller_book uuid NOT NULL,
+    seller_basis bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    seller_product text NOT NULL,
+    sku text NOT NULL,
+    product_name text NOT NULL,
+    unit text NOT NULL,
+    quantity bigint NOT NULL CHECK(quantity>0),
+    expiry boolean NOT NULL,
+    currency text NOT NULL,
+    goods_minor bigint NOT NULL CHECK(goods_minor>0),
+    ownership_at text NOT NULL CHECK(ownership_at IN ('departure','receipt')),
+    freight_by text NOT NULL CHECK(freight_by IN ('seller','buyer')),
+    duty_by text NOT NULL CHECK(duty_by IN ('seller','buyer')),
+    settlement_by text NOT NULL CHECK(settlement_by IN ('seller','buyer','none')),
+    offered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    offer jsonb NOT NULL,
+    CHECK(lower(origin_region)<>lower(destination_region)),
+    FOREIGN KEY(seller,seller_book) REFERENCES webos_files.item
+);
+CREATE INDEX regional_shipment_seller ON webos_inventory.regional_shipment(seller,offered_at DESC);
+CREATE INDEX regional_shipment_buyer ON webos_inventory.regional_shipment(buyer,offered_at DESC);
+CREATE INDEX regional_shipment_carrier ON webos_inventory.regional_shipment(carrier,offered_at DESC);
+
+CREATE TABLE webos_inventory.regional_acceptance (
+    shipment uuid PRIMARY KEY REFERENCES webos_inventory.regional_shipment,
+    buyer_business uuid NOT NULL REFERENCES webos_teams.business,
+    buyer_book uuid NOT NULL,
+    buyer_basis bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    buyer_location text NOT NULL,
+    buyer_product text NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_inventory.regional_clearance (
+    shipment uuid REFERENCES webos_inventory.regional_acceptance,
+    side text CHECK(side IN ('origin','destination')),
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    reference text NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(shipment,side)
+);
+CREATE TABLE webos_inventory.regional_dispatch (
+    shipment uuid PRIMARY KEY REFERENCES webos_inventory.regional_acceptance,
+    revision bigint UNIQUE NOT NULL REFERENCES webos_exchange.file_revision,
+    lots jsonb NOT NULL,
+    signed_at timestamptz NOT NULL
+);
+CREATE TABLE webos_inventory.regional_trip (
+    shipment uuid PRIMARY KEY REFERENCES webos_inventory.regional_dispatch,
+    carrier text NOT NULL REFERENCES webos_identity.subject,
+    fleet uuid NOT NULL,
+    depot text NOT NULL,
+    stop text[] NOT NULL,
+    departure bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    departed_at timestamptz NOT NULL,
+    delivery bigint REFERENCES webos_exchange.file_revision,
+    delivered_at timestamptz,
+    UNIQUE(carrier,fleet,depot,stop),
+    CHECK((delivery IS NULL)=(delivered_at IS NULL))
+);
+CREATE TABLE webos_inventory.regional_charge (
+    shipment uuid REFERENCES webos_inventory.regional_acceptance,
+    kind text CHECK(kind IN ('freight','duty','settlement')),
+    payer text NOT NULL REFERENCES webos_identity.subject,
+    revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    project uuid NOT NULL,
+    expense text NOT NULL,
+    digest text NOT NULL REFERENCES webos_files.content,
+    vendor text NOT NULL,
+    minor bigint NOT NULL CHECK(minor>=0),
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(shipment,kind),
+    UNIQUE(payer,project,expense), UNIQUE(shipment,digest)
+);
+CREATE TABLE webos_inventory.regional_receipt (
+    shipment uuid PRIMARY KEY REFERENCES webos_inventory.regional_trip,
+    revision bigint UNIQUE NOT NULL REFERENCES webos_exchange.file_revision,
+    signed_at timestamptz NOT NULL
+);
+
+ALTER TABLE webos_inventory.regional_shipment ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.regional_acceptance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.regional_clearance ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.regional_dispatch ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.regional_trip ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.regional_charge ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.regional_receipt ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_inventory.regional_actor(action text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for(action);
+BEGIN
+    IF NOT EXISTS(SELECT FROM unnest(ARRAY['contracts','inventory','fleet','expenses']) app
+        WHERE webos_files.app_available_to(app,who)) THEN
+        RAISE EXCEPTION 'Sign in for regional shipments' USING ERRCODE='42501'; END IF;
+    RETURN who;
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_affiliated(team uuid,who text,duty text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_business.affiliation r JOIN webos_identity.account a ON a.subject=r.person
+        WHERE (r.business,r.person,r.relationship)=(team,who,duty) AND r.until_at IS NULL AND NOT a.disabled)
+$$;
+
+CREATE FUNCTION webos_inventory.regional_roles(s webos_inventory.regional_shipment,who text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE
+      WHEN who=s.seller AND webos_inventory.replenish_buyer(s.seller_business,who) THEN 'seller'
+      WHEN who=s.buyer AND webos_inventory.regional_affiliated(s.seller_business,who,'customer') THEN 'buyer'
+      WHEN who=s.carrier AND webos_inventory.regional_affiliated(s.seller_business,who,'supplier') THEN 'carrier'
+      WHEN who=s.origin_office AND webos_business.allowed(s.seller_business,s.seller_business,who,'review') THEN 'origin'
+      WHEN who=s.destination_office AND webos_business.allowed(s.seller_business,s.seller_business,who,'review') THEN 'destination'
+    END
+$$;
+
+CREATE FUNCTION webos_inventory.regional_access(wanted uuid,who text,duty text DEFAULT NULL)
+RETURNS webos_inventory.regional_shipment LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE s webos_inventory.regional_shipment; role text;
+BEGIN
+    SELECT * INTO s FROM webos_inventory.regional_shipment r WHERE r.id=wanted;
+    role:=webos_inventory.regional_roles(s,who);
+    IF role IS NULL OR (duty IS NOT NULL AND role<>duty) THEN
+        RAISE EXCEPTION 'This shipment is unavailable to your account' USING ERRCODE='42501'; END IF;
+    RETURN s;
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_reference(wanted uuid) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$ SELECT 'RS-'||upper(wanted::text) $$;
+
+CREATE FUNCTION webos_inventory.regional_contracts(f webos_files.current_app_project)
+RETURNS TABLE(contract text,document text,digest text,title text,name text,currency text,amount bigint,notes text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT c.id,a.id,a.digest,c.title,split_part(a.path,'/',4),c.currency,
+        webos_invoice.minor_units(to_jsonb(c.amount),c.currency),c.attrs->>'notes'
+    FROM webos_contracts.book b JOIN webos_contracts.contract c USING(book)
+    JOIN webos_contracts.attachment a ON (a.book,a.contract)=(c.book,c.id)
+    JOIN webos_files.content content ON content.digest=a.digest
+    WHERE (b.owner_subject,b.item,b.ordinal)=(f.subject,f.id,f.ordinal)
+      AND c.status='active' AND c.attrs->>'deletedAt' IS NULL AND a.attrs->>'deletedAt' IS NULL
+      AND c.amount>0 AND coalesce(c.billing,'one-time')='one-time' AND c.currency ~ '^[A-Z]{3}$' AND c.currency<>'CC'
+      AND a.path ~* '\.pdf$' AND split_part(a.path,'/',4) ~ '^[^/\\[:cntrl:]]+$'
+      AND octet_length(content.bytes) BETWEEN 6 AND 4194304
+      AND substring(content.bytes FOR 5)=convert_to('%PDF-','UTF8')
+$$;
+
+CREATE FUNCTION webos_inventory.regional_stock(f webos_files.current_app_project)
+RETURNS TABLE(location text,location_name text,product text,sku text,name text,unit text,expiry boolean,held numeric)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH d AS (SELECT webos_inventory.read_native(f.subject,f.id,f.ordinal)#>'{backup,data}' AS data)
+    SELECT l->>'id',l->>'name',p->>'id',p->>'sku',p->>'name',p->>'unit',
+        coalesce((p->>'trackExpiry')::boolean,false),coalesce((p->'stock'->>(l->>'id'))::numeric,0)
+    FROM d CROSS JOIN LATERAL jsonb_array_elements(data->'locations') l
+    CROSS JOIN LATERAL jsonb_array_elements(data->'products') p
+    WHERE nullif(btrim(p->>'sku'),'') IS NOT NULL AND nullif(btrim(p->>'unit'),'') IS NOT NULL
+$$;
+
+CREATE FUNCTION webos_inventory.regional_businesses(who text) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name) ORDER BY b.name,b.id),'[]')
+    FROM webos_teams.business b WHERE webos_inventory.replenish_buyer(b.id,who)
+$$;
+
+CREATE FUNCTION webos_inventory.regional_directory() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.regional_actor('read');
+BEGIN
+    RETURN jsonb_build_object('businesses',webos_inventory.regional_businesses(who),'shipments',
+        (SELECT coalesce(jsonb_agg(to_jsonb(q) ORDER BY q.offered_at DESC,q.id),'[]') FROM (
+          SELECT s.id,s.offered_at,s.contract_title AS title,s.origin_region AS origin,s.destination_region AS destination,
+              webos_inventory.regional_reference(s.id) AS reference
+          FROM webos_inventory.regional_shipment s
+          WHERE who IN (s.seller,s.buyer,s.carrier,s.origin_office,s.destination_office)
+            AND webos_inventory.regional_roles(s,who) IS NOT NULL
+          ORDER BY s.offered_at DESC,s.id LIMIT 100) q));
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_cost(wanted uuid) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('goods',s.goods_minor,
+        'logistics',sum(c.minor) FILTER(WHERE c.kind IN ('freight','duty')),
+        'buyerLanded',s.goods_minor+coalesce(sum(c.minor) FILTER(WHERE c.kind IN ('freight','duty') AND c.payer=s.buyer),0),
+        'allLanded',s.goods_minor+coalesce(sum(c.minor) FILTER(WHERE c.kind IN ('freight','duty')),0),
+        'settlement',coalesce(sum(c.minor) FILTER(WHERE c.kind='settlement'),0),
+        'buyerTotal',s.goods_minor+coalesce(sum(c.minor) FILTER(WHERE c.payer=s.buyer),0),
+        'allTotal',s.goods_minor+coalesce(sum(c.minor),0),
+        'complete',count(c.kind)=(CASE s.settlement_by WHEN 'none' THEN 2 ELSE 3 END))
+    FROM webos_inventory.regional_shipment s LEFT JOIN webos_inventory.regional_charge c ON c.shipment=s.id
+    WHERE s.id=wanted GROUP BY s.id
+$$;
+
+CREATE FUNCTION webos_inventory.regional_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.regional_actor('read'); s webos_inventory.regional_shipment; role text;
+    acceptance webos_inventory.regional_acceptance; dispatch webos_inventory.regional_dispatch;
+    trip webos_inventory.regional_trip; receipt webos_inventory.regional_receipt; names jsonb; result jsonb;
+BEGIN
+    s:=webos_inventory.regional_access(wanted,who);
+    role:=webos_inventory.regional_roles(s,who);
+    SELECT * INTO acceptance FROM webos_inventory.regional_acceptance WHERE shipment=wanted;
+    SELECT * INTO dispatch FROM webos_inventory.regional_dispatch WHERE shipment=wanted;
+    SELECT * INTO trip FROM webos_inventory.regional_trip WHERE shipment=wanted;
+    SELECT * INTO receipt FROM webos_inventory.regional_receipt WHERE shipment=wanted;
+    SELECT jsonb_object_agg(p.role,a.username) INTO names
+        FROM (VALUES ('seller',s.seller),('buyer',s.buyer),('carrier',s.carrier),('origin',s.origin_office),
+                     ('destination',s.destination_office)) p(role,subject) JOIN webos_identity.account a USING(subject);
+    result:=jsonb_build_object('id',s.id,'reference',webos_inventory.regional_reference(s.id),'role',role,'names',names,
+        'title',s.contract_title,'origin',s.origin_region,'destination',s.destination_region,'originName',s.origin_name,
+        'destinationName',s.destination_name,'sku',s.sku,'product',s.product_name,'unit',s.unit,'quantity',s.quantity/1000.0,
+        'ownershipAt',s.ownership_at,'owner',CASE WHEN receipt.shipment IS NOT NULL OR
+            (trip.departure IS NOT NULL AND s.ownership_at='departure') THEN 'buyer' ELSE 'seller' END,
+        'accepted',acceptance.signed_at,'dispatched',dispatch.signed_at,'departed',trip.departed_at,
+        'delivered',trip.delivered_at,'received',receipt.signed_at,'lots',dispatch.lots,
+        'clearances',(SELECT coalesce(jsonb_object_agg(c.side,jsonb_build_object('reference',c.reference,'signedAt',c.signed_at)),'{}')
+             FROM webos_inventory.regional_clearance c WHERE c.shipment=wanted),
+        'revisions',(SELECT jsonb_object_agg(p.phase,d.token) FROM (VALUES ('contract',s.contract_revision),
+            ('dispatch',dispatch.revision),('departure',trip.departure),('delivery',trip.delivery),('receipt',receipt.revision))
+            p(phase,revision) LEFT JOIN webos_exchange.revision_info d USING(revision)));
+    IF role IN ('seller','buyer') THEN
+        result:=result||jsonb_build_object('terms',s.terms_digest,'pdf',s.pdf_digest,'currency',s.currency,
+            'payers',jsonb_build_object('freight',s.freight_by,'duty',s.duty_by,'settlement',s.settlement_by),
+            'charges',(SELECT coalesce(jsonb_object_agg(c.kind,jsonb_build_object('minor',c.minor,'vendor',c.vendor,
+                'digest',c.digest,'revision',f.token,'receipt',c.expense,'payer',CASE c.payer WHEN s.buyer THEN 'buyer' ELSE 'seller' END
+                )), '{}') FROM webos_inventory.regional_charge c
+                JOIN webos_exchange.revision_info f ON f.revision=c.revision WHERE c.shipment=wanted),
+            'cost',webos_inventory.regional_cost(wanted));
+    END IF;
+    RETURN result;
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_offer_options(team uuid,project_id uuid,expected text,stock_id uuid,stock_revision text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.regional_actor('read'); contract_book webos_files.current_app_project;
+    stock webos_files.current_app_project;
+BEGIN
+    IF NOT webos_inventory.replenish_buyer(team,who) THEN
+        RAISE EXCEPTION 'Only the selling business manager can offer a shipment' USING ERRCODE='42501'; END IF;
+    contract_book:=webos_inventory.wholesale_source(who,team,project_id,expected,'contracts/1-json-1');
+    stock:=webos_inventory.wholesale_source(who,team,stock_id,stock_revision,'inventory/1-json-1');
+    RETURN jsonb_build_object(
+        'contracts',(SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.title,c.name),'[]') FROM webos_inventory.regional_contracts(contract_book) c),
+        'stock',(SELECT coalesce(jsonb_agg(to_jsonb(p) ORDER BY p.location_name,p.name),'[]') FROM webos_inventory.regional_stock(stock) p WHERE p.held>0),
+        'buyers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+            FROM webos_identity.account a WHERE webos_inventory.regional_affiliated(team,a.subject,'customer')
+              AND webos_files.app_available_to('inventory',a.subject) AND webos_files.app_available_to('contracts',a.subject)),
+        'carriers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+            FROM webos_identity.account a WHERE webos_inventory.regional_affiliated(team,a.subject,'supplier')
+              AND webos_files.app_available_to('fleet',a.subject)),
+        'offices',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+            FROM webos_identity.account a WHERE a.subject<>who AND NOT a.disabled AND webos_business.allowed(team,team,a.subject,'review')
+              AND webos_files.app_available_to('contracts',a.subject)));
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_pdf(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.regional_actor('read'); s webos_inventory.regional_shipment; answer jsonb;
+BEGIN
+    s:=webos_inventory.regional_access(wanted,who);
+    IF who NOT IN (s.seller,s.buyer) THEN
+        RAISE EXCEPTION 'The agreement is available to the seller and buyer' USING ERRCODE='42501'; END IF;
+    SELECT jsonb_build_object('name',split_part(a.path,'/',4),'sha256',a.digest,'data',encode(c.bytes,'base64')) INTO answer
+    FROM webos_exchange.file_revision r
+    JOIN webos_contracts.book b ON (b.owner_subject,b.item,b.ordinal)=(r.owner_subject,r.item,r.ordinal)
+    JOIN webos_contracts.attachment a ON (a.book,a.contract,a.id,a.digest)=(b.book,s.contract,s.document,s.pdf_digest)
+    JOIN webos_files.content c ON c.digest=a.digest WHERE r.revision=s.contract_revision;
+    IF answer IS NULL THEN RAISE EXCEPTION 'The original agreement is unavailable' USING ERRCODE='WF404'; END IF;
+    RETURN answer;
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_offer(wanted uuid,team uuid,project_id uuid,expected text,stock_id uuid,stock_revision text,
+    terms jsonb) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.regional_actor('replace'); c webos_files.current_app_project; f webos_files.current_app_project;
+    a record; p record; prior webos_inventory.regional_shipment; body jsonb; units bigint; target text:=terms->>'buyer';
+    driver text:=terms->>'carrier'; origin_actor text:=terms->>'originOffice'; destination_actor text:=terms->>'destinationOffice';
+    orig bigint; digest text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    body:=jsonb_build_array(team,project_id,expected,stock_id,stock_revision,terms);
+    SELECT * INTO prior FROM webos_inventory.regional_shipment WHERE id=wanted;
+    IF FOUND THEN
+        IF prior.seller<>who OR prior.offer IS DISTINCT FROM body THEN
+            RAISE EXCEPTION 'This reference already identifies a different agreement' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.regional_details(wanted);
+    END IF;
+    IF NOT webos_inventory.replenish_buyer(team,who) OR NOT webos_inventory.regional_affiliated(team,target,'customer')
+       OR NOT webos_inventory.regional_affiliated(team,driver,'supplier')
+       OR NOT webos_business.allowed(team,team,origin_actor,'review')
+       OR NOT webos_business.allowed(team,team,destination_actor,'review')
+       OR NOT webos_files.app_available_to('contracts',target) OR NOT webos_files.app_available_to('inventory',target)
+       OR NOT webos_files.app_available_to('fleet',driver)
+       OR NOT webos_files.app_available_to('contracts',origin_actor) OR NOT webos_files.app_available_to('contracts',destination_actor)
+       OR (SELECT count(DISTINCT person) FROM unnest(ARRAY[who,target,driver,origin_actor,destination_actor]) person)<>5 THEN
+        RAISE EXCEPTION 'Select the authorized buyer, carrier, and two distinct regional offices' USING ERRCODE='42501'; END IF;
+    IF lower(terms->>'originRegion')=lower(terms->>'destinationRegion') THEN
+        RAISE EXCEPTION 'The shipment must identify two distinct regions' USING ERRCODE='WF409'; END IF;
+    c:=webos_inventory.wholesale_source(who,team,project_id,expected,'contracts/1-json-1');
+    f:=webos_inventory.wholesale_source(who,team,stock_id,stock_revision,'inventory/1-json-1');
+    SELECT * INTO a FROM webos_inventory.regional_contracts(c) o
+        WHERE (o.contract,o.document,o.digest)=(terms->>'contract',terms->>'document',terms->>'pdf');
+    IF NOT FOUND OR nullif(btrim(a.notes),'') IS NULL OR a.currency IS DISTINCT FROM
+         (webos_inventory.read_native(who,f.id,f.ordinal)#>>'{backup,data,settings,currency}') THEN
+        RAISE EXCEPTION 'Choose the saved priced freight agreement with shipment terms and its PDF' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO p FROM webos_inventory.regional_stock(f) o WHERE (o.location,o.product)=(terms->>'origin',terms->>'product');
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose a saved SKU and location' USING ERRCODE='WF409'; END IF;
+    units:=webos_inventory.units(terms->'quantity',p.unit='each');
+    IF units<=0 OR units>p.held*1000 THEN
+        RAISE EXCEPTION 'Available stock cannot fill that shipment' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_teams.bind_app_project(team,c.id,expected,'contracts/1-json-1');
+    PERFORM webos_teams.bind_app_project(team,f.id,stock_revision,'inventory/1-json-1');
+    orig:=webos_exchange.reference(c.subject,c.id,c.ordinal);
+    digest:=encode(sha256(convert_to(jsonb_build_array(wanted,orig,a.digest,p.sku,p.unit,units,a.currency,a.amount,body)::text,'UTF8')),'hex');
+    INSERT INTO webos_inventory.regional_shipment VALUES(wanted,team,who,target,driver,origin_actor,destination_actor,
+        terms->>'originRegion',terms->>'destinationRegion',p.location,p.location_name,terms->>'destination',
+        orig,a.contract,a.title,a.document,a.digest,digest,f.id,webos_exchange.reference(f.subject,f.id,f.ordinal),
+        p.product,p.sku,p.name,p.unit,units,p.expiry,a.currency,a.amount,terms->>'ownershipAt',terms->>'freightBy',
+        terms->>'dutyBy',terms->>'settlementBy',clock_timestamp(),body);
+    RETURN webos_inventory.regional_details(wanted);
+END $$;
+
+
+CREATE FUNCTION webos_inventory.regional_receive_options(wanted uuid,team uuid,project_id uuid,expected text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.regional_actor('read'); s webos_inventory.regional_shipment; stock webos_files.current_app_project;
+BEGIN
+    s:=webos_inventory.regional_access(wanted,who,'buyer');
+    IF NOT webos_inventory.replenish_buyer(team,who) OR team=s.seller_business THEN
+        RAISE EXCEPTION 'Choose the independent buying business' USING ERRCODE='42501'; END IF;
+    stock:=webos_inventory.wholesale_source(who,team,project_id,expected,'inventory/1-json-1');
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(p) ORDER BY p.location),'[]')
+        FROM webos_inventory.regional_stock(stock) p
+        WHERE (p.sku,p.unit,p.expiry,p.location_name)=(s.sku,s.unit,s.expiry,s.destination_name));
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_accept(wanted uuid,digest text,team uuid,project_id uuid,expected text,
+    location_id text,product_id text) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.regional_actor('replace'); s webos_inventory.regional_shipment;
+    prior webos_inventory.regional_acceptance; stock webos_files.current_app_project; p record;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    s:=webos_inventory.regional_access(wanted,who,'buyer');
+    IF NOT webos_inventory.replenish_buyer(team,who) OR team=s.seller_business THEN
+        RAISE EXCEPTION 'Choose the independent buying business' USING ERRCODE='42501'; END IF;
+    IF s.terms_digest IS DISTINCT FROM digest THEN
+        RAISE EXCEPTION 'Review the same PDF and shipment terms before signing' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO prior FROM webos_inventory.regional_acceptance WHERE shipment=wanted;
+    IF FOUND THEN
+        IF (prior.buyer_business,prior.buyer_book,prior.buyer_location,prior.buyer_product,
+            (SELECT token FROM webos_exchange.revision_info WHERE revision=prior.buyer_basis))
+           IS DISTINCT FROM (team,project_id,location_id,product_id,expected) THEN
+            RAISE EXCEPTION 'This shipment already has a signed buyer destination' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.regional_details(wanted);
+    END IF;
+    stock:=webos_inventory.wholesale_source(who,team,project_id,expected,'inventory/1-json-1');
+    SELECT * INTO p FROM webos_inventory.regional_stock(stock) a WHERE (a.location,a.product)=(location_id,product_id);
+    IF NOT FOUND OR (p.sku,p.unit,p.expiry,p.location_name) IS DISTINCT FROM (s.sku,s.unit,s.expiry,s.destination_name)
+       OR (webos_inventory.read_native(who,stock.id,stock.ordinal)#>>'{backup,data,settings,currency}') IS DISTINCT FROM s.currency THEN
+        RAISE EXCEPTION 'Choose the agreed destination, SKU, unit, expiry tracking and currency' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_teams.bind_app_project(team,stock.id,expected,'inventory/1-json-1');
+    INSERT INTO webos_inventory.regional_acceptance VALUES(wanted,team,stock.id,
+        webos_exchange.reference(stock.subject,stock.id,stock.ordinal),location_id,product_id,clock_timestamp());
+    RETURN webos_inventory.regional_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_clear(wanted uuid,side_value text,clearance text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.regional_actor('replace'); s webos_inventory.regional_shipment;
+    prior webos_inventory.regional_clearance;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    s:=webos_inventory.regional_access(wanted,who,side_value);
+    SELECT * INTO prior FROM webos_inventory.regional_clearance WHERE (shipment,side)=(wanted,side_value);
+    IF FOUND THEN
+        IF prior.reference IS DISTINCT FROM clearance THEN
+            RAISE EXCEPTION 'This office already signed a different reference' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.regional_details(wanted);
+    END IF;
+    IF NOT EXISTS(SELECT FROM webos_inventory.regional_acceptance WHERE shipment=wanted)
+       OR (side_value='destination' AND NOT EXISTS(SELECT FROM webos_inventory.regional_trip WHERE shipment=wanted AND delivery IS NOT NULL)) THEN
+        RAISE EXCEPTION 'Wait for the signed shipment and the required Fleet handoff' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_inventory.regional_clearance(shipment,side,actor,reference) VALUES(wanted,side_value,who,clearance);
+    RETURN webos_inventory.regional_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_movement(s webos_inventory.regional_shipment,receiver boolean,stamp timestamptz)
+RETURNS jsonb LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE a webos_inventory.regional_acceptance; stock webos_files.current_app_project; doc jsonb;
+    product record; location_id text; product_id text; revised jsonb; date_lots jsonb:='[]'; costs jsonb; zone text;
+    at_ms bigint:=floor(extract(epoch FROM stamp)*1000)::bigint;
+    phase text:=CASE WHEN receiver THEN 'receipt' ELSE 'dispatch' END; amount numeric:=s.quantity/1000.0;
+    landed numeric; book_cost numeric;
+BEGIN
+    IF receiver THEN
+        SELECT * INTO a FROM webos_inventory.regional_acceptance WHERE shipment=s.id;
+        IF NOT webos_inventory.replenish_buyer(a.buyer_business,s.buyer) THEN
+            RAISE EXCEPTION 'The receiver no longer manages the buying business' USING ERRCODE='42501'; END IF;
+        stock:=webos_inventory.wholesale_source(s.buyer,a.buyer_business,a.buyer_book,NULL,'inventory/1-json-1');
+        location_id:=a.buyer_location; product_id:=a.buyer_product;
+    ELSE
+        stock:=webos_inventory.wholesale_source(s.seller,s.seller_business,s.seller_book,NULL,'inventory/1-json-1');
+        location_id:=s.origin_location; product_id:=s.seller_product;
+    END IF;
+    doc:=webos_inventory.read_native(stock.subject,stock.id,stock.ordinal);
+    SELECT p.value,p.n INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY p(value,n)
+      WHERE p.value->>'id'=product_id;
+    IF NOT FOUND OR (product.value->>'sku',product.value->>'unit',coalesce((product.value->>'trackExpiry')::boolean,false))
+       IS DISTINCT FROM (s.sku,s.unit,s.expiry)
+       OR doc#>>'{backup,data,settings,currency}' IS DISTINCT FROM s.currency THEN
+        RAISE EXCEPTION 'Restore the original stock SKU, units, expiry tracking and book currency' USING ERRCODE='WF409'; END IF;
+    SELECT coalesce(l->>'timeZone','UTC') INTO zone FROM jsonb_array_elements(doc#>'{backup,data,locations}') l
+        WHERE (l->>'id',l->>'name')=(location_id,CASE WHEN receiver THEN s.destination_name ELSE s.origin_name END);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Keep the agreed stockroom location' USING ERRCODE='WF409'; END IF;
+    IF s.expiry AND NOT receiver THEN
+        date_lots:=webos_inventory.branch_transfer_take_lots(product.value,location_id,amount);
+        IF (SELECT sum((lot->>'qty')::numeric) FROM jsonb_array_elements(date_lots) lot) IS DISTINCT FROM amount THEN
+            RAISE EXCEPTION 'The stockroom cannot fill the signed shipment' USING ERRCODE='WF409'; END IF;
+    END IF;
+    revised:=webos_inventory.apply_movement(product.value,location_id,CASE WHEN receiver THEN amount ELSE -amount END,at_ms);
+    IF receiver THEN
+        IF s.expiry THEN
+            SELECT lots INTO date_lots FROM webos_inventory.regional_dispatch WHERE shipment=s.id;
+            revised:=jsonb_set(revised,ARRAY['lots',location_id],
+                webos_inventory.branch_transfer_put_lots(product.value,date_lots,location_id));
+        END IF;
+        costs:=webos_inventory.regional_cost(s.id);
+        -- The Inventory editor stores unit costs rounded to two decimal places.
+        -- Keep the full exact shipment basis next to the receipt movement.
+        landed:=(costs->>'buyerLanded')::numeric/webos_invoice.minor_units('1'::jsonb,s.currency);
+        book_cost:=coalesce((product.value->>'cost')::numeric,0);
+        revised:=jsonb_set(revised,'{cost}',to_jsonb(round((book_cost*(product.value->>'quantity')::numeric
+            +landed)/(revised->>'quantity')::numeric,2)));
+    END IF;
+    doc:=jsonb_set(doc,ARRAY['backup','data','products',(product.n-1)::text],revised);
+    doc:=jsonb_set(doc,'{backup,data,activity}',jsonb_build_array(jsonb_build_object('id','regional-'||phase||'-'||s.id,
+        'at',at_ms,'kind','regional-shipment','productId',product_id,'name',s.product_name,'quantity',revised->'quantity',
+        'delta',CASE WHEN receiver THEN amount ELSE -amount END,'unit',s.unit,'locationId',location_id,
+        'locationName',CASE WHEN receiver THEN s.destination_name ELSE s.origin_name END,
+        'timeZone',zone,'localDate',(to_timestamp(at_ms::numeric/1000) AT TIME ZONE zone)::date,
+        'shipment',s.id,'regionalPhase',phase,'currency',s.currency,'costEvidence',costs,
+        'note',webos_inventory.regional_reference(s.id)||' · '||s.origin_region||' → '||s.destination_region))
+        ||(doc#>'{backup,data,activity}'));
+    RETURN jsonb_build_object('edition',webos_inventory.production_stock_edition(stock,doc,stock.subject,stamp),'lots',date_lots);
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_dispatch(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.regional_actor('replace'); s webos_inventory.regional_shipment; result jsonb;
+    stamp timestamptz;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    s:=webos_inventory.regional_access(wanted,who,'seller');
+    IF NOT EXISTS(SELECT FROM webos_inventory.regional_clearance WHERE (shipment,side)=(wanted,'origin')) THEN
+        RAISE EXCEPTION 'Wait for the buyer signature and origin office release' USING ERRCODE='WF409'; END IF;
+    IF NOT EXISTS(SELECT FROM webos_inventory.regional_dispatch WHERE shipment=wanted) THEN
+        stamp:=clock_timestamp();
+        result:=webos_inventory.regional_movement(s,false,stamp);
+        INSERT INTO webos_inventory.regional_dispatch VALUES(wanted,(result->>'edition')::bigint,result->'lots',stamp);
+    END IF;
+    RETURN webos_inventory.regional_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_fleet(wanted uuid,phase text,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.regional_actor('replace'); s webos_inventory.regional_shipment;
+    dispatch webos_inventory.regional_dispatch; trip webos_inventory.regional_trip; fleet webos_files.current_app_project;
+    hit record; pinned bigint; previous bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    s:=webos_inventory.regional_access(wanted,who,'carrier');
+    SELECT * INTO dispatch FROM webos_inventory.regional_dispatch WHERE shipment=wanted;
+    SELECT * INTO trip FROM webos_inventory.regional_trip WHERE shipment=wanted;
+    IF dispatch.shipment IS NULL OR (phase='delivered' AND trip.shipment IS NULL) THEN
+        RAISE EXCEPTION 'Link the seller stock release and Fleet departure first' USING ERRCODE='WF409'; END IF;
+    previous:=CASE phase WHEN 'departed' THEN trip.departure ELSE trip.delivery END;
+    IF previous IS NOT NULL THEN
+        IF (trip.fleet,(SELECT token FROM webos_exchange.revision_info WHERE revision=previous)) IS DISTINCT FROM (project_id,expected) THEN
+            RAISE EXCEPTION 'This shipment already has a different signed stop edition' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.regional_details(wanted);
+    END IF;
+    fleet:=webos_inventory.wholesale_source(who,s.seller_business,project_id,expected,'fleet/1-json-1');
+    BEGIN
+        SELECT DISTINCT ON (d.depot,d.identity) d.depot,d.identity,(e.attributes->>'at')::timestamptz AS occurred INTO STRICT hit
+        FROM webos_fleet.fact_delivery_stop d JOIN webos_fleet.fact_delivery_event e
+          ON (e.home,e.item,e.depot,e.identity[1:4])=(d.home,d.item,d.depot,d.identity)
+        JOIN webos_files.revision r ON (r.subject,r.id,r.ordinal,r.actor)=(e.home,e.item,e.since,who)
+        WHERE (d.home,d.item,d.attributes->>'orderRef',d.attributes->>'destination')
+            =(who,fleet.id,webos_inventory.regional_reference(wanted),s.destination_name)
+          AND d.since<=fleet.ordinal AND (d.until IS NULL OR fleet.ordinal<d.until)
+          AND e.since<=fleet.ordinal AND (e.until IS NULL OR fleet.ordinal<e.until)
+          AND e.attributes->>'kind'=phase AND r.accepted_at>=dispatch.signed_at
+          AND (e.attributes->>'at')::timestamptz>=date_trunc('milliseconds',dispatch.signed_at)
+          AND (e.attributes->>'at')::timestamptz<=r.accepted_at+interval '2 minutes'
+          AND (phase='departed' OR ((fleet.id,d.depot,d.identity)=(trip.fleet,trip.depot,trip.stop)
+            AND (e.attributes->>'at')::timestamptz>trip.departed_at))
+        ORDER BY d.depot,d.identity,occurred;
+    EXCEPTION WHEN no_data_found OR too_many_rows THEN
+        RAISE EXCEPTION 'Save one Fleet event with this shipment reference and exact receiving location' USING ERRCODE='WF409';
+    END;
+    pinned:=webos_exchange.reference(fleet.subject,fleet.id,fleet.ordinal);
+    IF phase='departed' THEN
+        INSERT INTO webos_inventory.regional_trip(shipment,carrier,fleet,depot,stop,departure,departed_at)
+            VALUES(wanted,who,fleet.id,hit.depot,hit.identity,pinned,hit.occurred);
+    ELSE
+        UPDATE webos_inventory.regional_trip SET delivery=pinned,delivered_at=hit.occurred WHERE shipment=wanted;
+    END IF;
+    RETURN webos_inventory.regional_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_expenses(f webos_files.current_app_project,s webos_inventory.regional_shipment)
+RETURNS TABLE(expense text,vendor text,minor bigint,digest text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT e.body->>'id',coalesce(e.body->>'vendor','Receipt'),webos_expense.minor_units(e.body->'amount',s.currency),r.digest
+    FROM webos_expense.live_expenses(webos_expense.read_native(f.subject,f.id,f.ordinal)) e
+    JOIN webos_expense.receipt r ON (r.subject,r.item,r.path)=(f.subject,f.id,e.body->>'receiptPath')
+    JOIN webos_expense.receipt_period p ON (p.subject,p.item,p.path)=(r.subject,r.item,r.path)
+    WHERE e.body->>'currency'=s.currency
+      AND strpos(e.body->>'notes',webos_inventory.regional_reference(s.id))>0
+      AND p.since<=f.ordinal AND (p.until IS NULL OR f.ordinal<p.until)
+      AND coalesce(e.body->>'deletedAt','')=''
+$$;
+
+CREATE FUNCTION webos_inventory.regional_charge_source(who text,s webos_inventory.regional_shipment,project_id uuid,expected text)
+RETURNS webos_files.current_app_project LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE team uuid;
+BEGIN
+    IF who=s.buyer THEN
+        SELECT buyer_business INTO team FROM webos_inventory.regional_acceptance WHERE shipment=s.id;
+    ELSIF who=s.seller THEN team:=s.seller_business; END IF;
+    IF team IS NULL OR NOT webos_inventory.replenish_buyer(team,who) THEN
+        RAISE EXCEPTION 'Sign the shipment for the paying business first' USING ERRCODE='42501'; END IF;
+    RETURN webos_inventory.wholesale_source(who,team,project_id,expected,'expenses/1-json-1');
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_charge_options(wanted uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.regional_actor('read'); s webos_inventory.regional_shipment;
+BEGIN
+    s:=webos_inventory.regional_access(wanted,who);
+    RETURN (SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.vendor,x.expense),'[]') FROM webos_inventory.regional_expenses(
+        webos_inventory.regional_charge_source(who,s,project_id,expected),s) x);
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_attach_charge(wanted uuid,kind_value text,project_id uuid,expected text,expense_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.regional_actor('replace'); s webos_inventory.regional_shipment; role text;
+    prior webos_inventory.regional_charge; f webos_files.current_app_project; e record;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    s:=webos_inventory.regional_access(wanted,who);
+    role:=CASE kind_value WHEN 'freight' THEN s.freight_by WHEN 'duty' THEN s.duty_by WHEN 'settlement' THEN s.settlement_by END;
+    IF role IS NULL OR role<>webos_inventory.regional_roles(s,who) THEN
+        RAISE EXCEPTION 'Only the payer named in the contract can attach this receipt' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_inventory.regional_charge WHERE (shipment,kind)=(wanted,kind_value);
+    IF FOUND THEN
+        IF (prior.project,prior.expense,(SELECT token FROM webos_exchange.revision_info WHERE revision=prior.revision))
+            IS DISTINCT FROM (project_id,expense_id,expected) THEN
+            RAISE EXCEPTION 'This charge already has an original signed receipt' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.regional_details(wanted);
+    END IF;
+    f:=webos_inventory.regional_charge_source(who,s,project_id,expected);
+    SELECT * INTO e FROM webos_inventory.regional_expenses(f,s) x WHERE x.expense=expense_id;
+    IF NOT FOUND OR e.minor<0 OR (kind_value='settlement' AND e.minor=0) THEN
+        RAISE EXCEPTION 'Choose the original saved receipt naming this shipment and currency' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_inventory.regional_charge(shipment,kind,payer,revision,project,expense,digest,vendor,minor)
+        VALUES(wanted,kind_value,who,webos_exchange.reference(f.subject,f.id,f.ordinal),f.id,e.expense,e.digest,e.vendor,e.minor);
+    RETURN webos_inventory.regional_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.regional_receive(wanted uuid,amount jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.regional_actor('replace'); s webos_inventory.regional_shipment;
+    stamp timestamptz; result jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    s:=webos_inventory.regional_access(wanted,who,'buyer');
+    IF webos_inventory.units(amount,s.unit='each') IS DISTINCT FROM s.quantity THEN
+        RAISE EXCEPTION 'The observed quantity differs from this shipment' USING ERRCODE='WF409'; END IF;
+    IF NOT EXISTS(SELECT FROM webos_inventory.regional_clearance WHERE (shipment,side)=(wanted,'destination'))
+        OR NOT coalesce((webos_inventory.regional_cost(wanted)->>'complete')::boolean,false) THEN
+        RAISE EXCEPTION 'Wait for destination clearance and all agreed expense receipts' USING ERRCODE='WF409'; END IF;
+    IF NOT EXISTS(SELECT FROM webos_inventory.regional_receipt WHERE shipment=wanted) THEN
+        stamp:=clock_timestamp();
+        result:=webos_inventory.regional_movement(s,true,stamp);
+        INSERT INTO webos_inventory.regional_receipt VALUES(wanted,(result->>'edition')::bigint,stamp);
+    END IF;
+    RETURN webos_inventory.regional_details(wanted);
+END $$;
+
+REVOKE ALL ON webos_inventory.regional_shipment,webos_inventory.regional_acceptance,webos_inventory.regional_clearance,
+    webos_inventory.regional_dispatch,webos_inventory.regional_trip,webos_inventory.regional_charge,webos_inventory.regional_receipt FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_inventory.regional_actor(text),webos_inventory.regional_affiliated(uuid,text,text),
+    webos_inventory.regional_roles(webos_inventory.regional_shipment,text),webos_inventory.regional_access(uuid,text,text),
+    webos_inventory.regional_reference(uuid),webos_inventory.regional_contracts(webos_files.current_app_project),
+    webos_inventory.regional_stock(webos_files.current_app_project),webos_inventory.regional_businesses(text),webos_inventory.regional_cost(uuid),
+    webos_inventory.regional_movement(webos_inventory.regional_shipment,boolean,timestamptz),
+    webos_inventory.regional_expenses(webos_files.current_app_project,webos_inventory.regional_shipment),
+    webos_inventory.regional_charge_source(text,webos_inventory.regional_shipment,uuid,text),
+    webos_inventory.regional_directory(),webos_inventory.regional_details(uuid),webos_inventory.regional_pdf(uuid),
+    webos_inventory.regional_offer_options(uuid,uuid,text,uuid,text),webos_inventory.regional_offer(uuid,uuid,uuid,text,uuid,text,jsonb),
+    webos_inventory.regional_receive_options(uuid,uuid,uuid,text),webos_inventory.regional_accept(uuid,text,uuid,uuid,text,text,text),
+    webos_inventory.regional_clear(uuid,text,text),webos_inventory.regional_dispatch(uuid),webos_inventory.regional_fleet(uuid,text,uuid,text),
+    webos_inventory.regional_charge_options(uuid,uuid,text),webos_inventory.regional_attach_charge(uuid,text,uuid,text,text),
+    webos_inventory.regional_receive(uuid,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_inventory.regional_directory(),webos_inventory.regional_details(uuid),webos_inventory.regional_pdf(uuid),
+    webos_inventory.regional_offer_options(uuid,uuid,text,uuid,text),webos_inventory.regional_offer(uuid,uuid,uuid,text,uuid,text,jsonb),
+    webos_inventory.regional_receive_options(uuid,uuid,uuid,text),webos_inventory.regional_accept(uuid,text,uuid,uuid,text,text,text),
+    webos_inventory.regional_clear(uuid,text,text),webos_inventory.regional_dispatch(uuid),webos_inventory.regional_fleet(uuid,text,uuid,text),
+    webos_inventory.regional_charge_options(uuid,uuid,text),webos_inventory.regional_attach_charge(uuid,text,uuid,text,text),
+    webos_inventory.regional_receive(uuid,jsonb) TO :"files_role";
+
+COMMIT;
+

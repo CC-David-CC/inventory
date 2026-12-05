@@ -111,6 +111,25 @@ TRANSFER_FIELDS = {
 TRANSFER_WRITES = ('branch-transfer-plan', 'branch-transfer-dispatch', 'branch-transfer-fleet',
                    'branch-transfer-receive', 'branch-transfer-cancel')
 
+REGIONAL_SOURCE = ('business', 'project', 'revision', 'stockroom', 'stockRevision')
+REGIONAL_FIELDS = {
+    'regional-directory': (),
+    'regional-details': ('shipment',),
+    'regional-pdf': ('shipment',),
+    'regional-offer-options': REGIONAL_SOURCE,
+    'regional-offer': ('shipment', *REGIONAL_SOURCE, 'terms'),
+    'regional-receive-options': ('shipment', 'business', 'project', 'revision'),
+    'regional-accept': ('shipment', 'digest', 'business', 'project', 'revision', 'location', 'product'),
+    'regional-clear': ('shipment', 'side', 'clearance'),
+    'regional-dispatch': ('shipment',),
+    'regional-fleet': ('shipment', 'phase', 'project', 'revision'),
+    'regional-charge-options': ('shipment', 'project', 'revision'),
+    'regional-attach-charge': ('shipment', 'kind', 'project', 'revision', 'expense'),
+    'regional-receive': ('shipment', 'quantity'),
+}
+REGIONAL_WRITES = ('regional-offer', 'regional-accept', 'regional-clear', 'regional-dispatch',
+                   'regional-fleet', 'regional-attach-charge', 'regional-receive')
+
 
 def identifier(value):
     try:
@@ -383,6 +402,58 @@ def branch_transfer_value(request, field):
     raise Denied('Review the branch transfer form')
 
 
+def regional_text(value, limit):
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= limit or re.search(r'[\x00-\x1f\x7f]', value):
+        raise Denied('Enter a valid shipment reference or location')
+    return value.strip()
+
+
+def regional_terms(terms):
+    if not isinstance(terms, dict):
+        raise Denied('Review the shipment terms')
+    exact(terms, ('contract', 'document', 'pdf', 'origin', 'product', 'quantity', 'originRegion',
+                  'destinationRegion', 'destination', 'buyer', 'carrier', 'originOffice', 'destinationOffice',
+                  'ownershipAt', 'freightBy', 'dutyBy', 'settlementBy'))
+    for key in ('buyer', 'carrier', 'originOffice', 'destinationOffice'):
+        person = terms[key]
+        if not isinstance(person, str) or not person.startswith('user:'):
+            raise Denied('Select the named parties to this shipment')
+        identifier(person[5:])
+    for key in ('contract', 'document', 'origin', 'product'):
+        regional_text(terms[key], 160)
+    if not isinstance(terms['pdf'], str) or not re.fullmatch(r'[a-f0-9]{64}', terms['pdf']):
+        raise Denied('Choose the original agreement PDF')
+    for key, choices in (
+        ('ownershipAt', ('departure', 'receipt')), ('freightBy', ('seller', 'buyer')),
+        ('dutyBy', ('seller', 'buyer')), ('settlementBy', ('seller', 'buyer', 'none')),
+    ):
+        if terms[key] not in choices:
+            raise Denied('Select ownership and each payer')
+    areas = {key: regional_text(terms[key], 160) for key in ('originRegion', 'destinationRegion', 'destination')}
+    return Jsonb({**terms, **areas, 'quantity':production_quantity(terms['quantity'], .001)})
+
+
+def regional_value(request, field):
+    value = request[field]
+    if field in ('shipment', 'business', 'project', 'stockroom'):
+        return UUID(identifier(value))
+    if field in ('revision', 'stockRevision'):
+        project_revision(identifier(request['project' if field == 'revision' else 'stockroom']), value)
+        return value
+    if field == 'terms':
+        return regional_terms(value)
+    if field == 'quantity':
+        return Jsonb(production_quantity(value, .001))
+    if field == 'digest' and isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value):
+        return value
+    if field in ('location', 'product', 'clearance', 'expense'):
+        return regional_text(value, 160)
+    choices = {'side':('origin', 'destination'), 'phase':('departed', 'delivered'), 'kind':('freight', 'duty', 'settlement')}
+    if value in choices.get(field, ()):
+        return value
+    raise Denied('Review the regional shipment form')
+
+
 def workflow_request(store, principal, request, fields, value, writes):
     operation = request['operation']
     exact(request,('resource','operation',*fields))
@@ -425,6 +496,11 @@ def dispatch(store, principal, request):
     if operation in TRANSFER_FIELDS:
         result = workflow_request(store, principal, request, TRANSFER_FIELDS[operation], branch_transfer_value, TRANSFER_WRITES)
         if operation in ('branch-transfer-dispatch', 'branch-transfer-receive'):
+            notify(store, principal)
+        return result
+    if operation in REGIONAL_FIELDS:
+        result = workflow_request(store, principal, request, REGIONAL_FIELDS[operation], regional_value, REGIONAL_WRITES)
+        if operation in ('regional-dispatch', 'regional-receive'):
             notify(store, principal)
         return result
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:
