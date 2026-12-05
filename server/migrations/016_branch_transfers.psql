@@ -1,0 +1,428 @@
+BEGIN;
+
+CREATE TABLE webos_inventory.branch_transfer (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_business.workspace,
+    manager text NOT NULL REFERENCES webos_identity.subject,
+    sender text NOT NULL REFERENCES webos_identity.subject,
+    carrier text NOT NULL REFERENCES webos_identity.subject,
+    receiver text NOT NULL REFERENCES webos_identity.subject,
+    stockroom uuid NOT NULL,
+    planned_revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    origin text NOT NULL,
+    origin_name text NOT NULL,
+    destination text NOT NULL,
+    destination_name text NOT NULL,
+    planned_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    canceled_at timestamptz,
+    dispatch_stock bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    dispatched_at timestamptz,
+    dispatched_lots jsonb,
+    fleet_project uuid,
+    fleet_depot text,
+    fleet_stop text[],
+    departure_revision bigint REFERENCES webos_exchange.file_revision,
+    departure_event timestamptz,
+    delivery_revision bigint REFERENCES webos_exchange.file_revision,
+    delivery_event timestamptz,
+    receipt_stock bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    received_at timestamptz,
+    FOREIGN KEY(manager,stockroom) REFERENCES webos_files.item,
+    CHECK(sender<>receiver AND origin<>destination),
+    CHECK((dispatch_stock IS NOT NULL) = (dispatched_at IS NOT NULL AND dispatched_lots IS NOT NULL)),
+    CHECK(canceled_at IS NULL OR dispatch_stock IS NULL),
+    CHECK((departure_revision IS NOT NULL) = (fleet_project IS NOT NULL AND fleet_depot IS NOT NULL AND fleet_stop IS NOT NULL AND departure_event IS NOT NULL)),
+    CHECK(departure_revision IS NULL OR dispatch_stock IS NOT NULL),
+    CHECK((delivery_revision IS NOT NULL) = (delivery_event IS NOT NULL)),
+    CHECK(delivery_revision IS NULL OR (departure_revision IS NOT NULL AND delivery_event>departure_event)),
+    CHECK((receipt_stock IS NOT NULL) = (received_at IS NOT NULL)),
+    CHECK(receipt_stock IS NULL OR delivery_revision IS NOT NULL),
+    UNIQUE(carrier,fleet_project,fleet_depot,fleet_stop)
+);
+CREATE TABLE webos_inventory.branch_transfer_line (
+    transfer uuid NOT NULL REFERENCES webos_inventory.branch_transfer,
+    position integer NOT NULL CHECK(position>0),
+    product text NOT NULL,
+    sku text NOT NULL CHECK(length(sku)>0),
+    name text NOT NULL,
+    unit text NOT NULL,
+    track_expiry boolean NOT NULL,
+    thousandths bigint NOT NULL CHECK(thousandths>0),
+    PRIMARY KEY(transfer,position),
+    UNIQUE(transfer,product)
+);
+CREATE INDEX branch_transfer_owner ON webos_inventory.branch_transfer(manager,stockroom);
+CREATE INDEX branch_transfer_sender ON webos_inventory.branch_transfer(sender);
+CREATE INDEX branch_transfer_carrier ON webos_inventory.branch_transfer(carrier);
+CREATE INDEX branch_transfer_receiver ON webos_inventory.branch_transfer(receiver);
+ALTER TABLE webos_inventory.branch_transfer ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.branch_transfer_line ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_inventory.branch_transfer_worker(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT (webos_business.owns(team,who) OR webos_business.allowed(team,team,who,'work'))
+      AND webos_files.app_available_to('inventory',who)
+$$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_roles(t webos_inventory.branch_transfer,who text) RETURNS text[]
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT array_remove(ARRAY[
+      CASE WHEN t.manager=who AND webos_inventory.replenish_buyer(t.business,who) THEN 'manager' END,
+      CASE WHEN t.sender=who AND webos_inventory.branch_transfer_worker(t.business,who) THEN 'sender' END,
+      CASE WHEN t.carrier=who AND webos_inventory.branch_transfer_worker(t.business,who)
+          AND webos_files.app_available_to('fleet',who) THEN 'carrier' END,
+      CASE WHEN t.receiver=who AND webos_inventory.branch_transfer_worker(t.business,who) THEN 'receiver' END
+    ],NULL)
+$$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_access(wanted uuid,who text,duty text) RETURNS webos_inventory.branch_transfer
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE t webos_inventory.branch_transfer; grants text[];
+BEGIN
+    SELECT * INTO t FROM webos_inventory.branch_transfer b WHERE b.id=wanted;
+    grants:=webos_inventory.branch_transfer_roles(t,who);
+    IF t.id IS NULL OR cardinality(grants)=0 OR (duty IS NOT NULL AND NOT duty=ANY(grants)) THEN
+        RAISE EXCEPTION 'This transfer is unavailable for your assignment' USING ERRCODE='42501';
+    END IF;
+    RETURN t;
+END $$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_state(t webos_inventory.branch_transfer) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT CASE WHEN t.canceled_at IS NOT NULL THEN 'canceled'
+        WHEN t.receipt_stock IS NOT NULL THEN 'received'
+        WHEN t.delivery_revision IS NOT NULL THEN 'at_destination'
+        WHEN t.departure_revision IS NOT NULL THEN 'en_route'
+        WHEN t.dispatch_stock IS NOT NULL THEN 'dispatched' ELSE 'planned' END
+$$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_reference(wanted uuid) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT 'BT-'||upper(wanted::text)
+$$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read');
+BEGIN
+    RETURN jsonb_build_object('businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name)
+        ORDER BY b.name,b.id),'[]') FROM webos_teams.business b WHERE webos_inventory.replenish_buyer(b.id,who)),
+        'transfers',(SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.planned_at DESC,r.id),'[]') FROM (
+         SELECT t.id,webos_inventory.branch_transfer_reference(t.id) AS reference,
+            t.origin_name AS origin,t.destination_name AS destination,b.name AS owner,
+            webos_inventory.branch_transfer_state(t) AS state,t.planned_at
+         FROM webos_inventory.branch_transfer t JOIN webos_teams.business b ON b.id=t.business
+         WHERE who IN (t.manager,t.sender,t.carrier,t.receiver)
+            AND cardinality(webos_inventory.branch_transfer_roles(t,who))>0
+         ORDER BY t.planned_at DESC,t.id LIMIT 100) r));
+END $$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); t webos_inventory.branch_transfer;
+    company text;
+BEGIN
+    t:=webos_inventory.branch_transfer_access(wanted,who,NULL);
+    SELECT b.name INTO company FROM webos_teams.business b WHERE b.id=t.business;
+    RETURN jsonb_build_object('id',t.id,'reference',webos_inventory.branch_transfer_reference(t.id),
+      'business',t.business,'owner',company,'origin',t.origin_name,'destination',t.destination_name,
+      'roles',webos_inventory.branch_transfer_roles(t,who),'state',webos_inventory.branch_transfer_state(t),
+      'plannedAt',t.planned_at,'dispatchedAt',t.dispatched_at,'canceledAt',t.canceled_at,
+      'departureTime',t.departure_event,'deliveryTime',t.delivery_event,'receivedAt',t.received_at,
+      'workers',(SELECT jsonb_object_agg(r.role,coalesce(a.username,r.subject))
+        FROM (VALUES ('manager',t.manager),('sender',t.sender),('carrier',t.carrier),('receiver',t.receiver)) r(role,subject)
+        LEFT JOIN webos_identity.account a ON a.subject=r.subject),
+      'revisions',(SELECT jsonb_object_agg(r.phase,i.token) FROM (VALUES ('planned',t.planned_revision),
+        ('dispatch',t.dispatch_stock),('departure',t.departure_revision),('delivery',t.delivery_revision),
+        ('receipt',t.receipt_stock)) r(phase,revision) LEFT JOIN webos_exchange.revision_info i USING(revision)),
+      'fleetProject',t.fleet_project,
+      'lines',(SELECT jsonb_agg(jsonb_build_object('product',l.product,'sku',l.sku,'name',l.name,'unit',l.unit,
+         'quantity',trim_scale(l.thousandths/1000.0),'inTransit',CASE WHEN t.dispatch_stock IS NOT NULL AND t.receipt_stock IS NULL
+           THEN trim_scale(l.thousandths/1000.0) ELSE 0 END, 'lots',t.dispatched_lots->l.product) ORDER BY l.position)
+        FROM webos_inventory.branch_transfer_line l WHERE l.transfer=t.id));
+END $$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_options(team uuid,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); f webos_files.current_app_project; data jsonb;
+BEGIN
+    f:=webos_inventory.replenish_book(team,who,item_id,expected);
+    data:=webos_inventory.read_native(who,f.id,f.ordinal)#>'{backup,data}';
+    RETURN jsonb_build_object('locations',data->'locations',
+      'products',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',p->'id','name',p->'name','sku',p->'sku',
+          'unit',p->'unit','stock',p->'stock') ORDER BY p->>'name',p->>'id'),'[]')
+        FROM jsonb_array_elements(data->'products') p WHERE p->'archived' IS DISTINCT FROM 'true'
+           AND p->>'kit' IS DISTINCT FROM 'sell' AND nullif(p->>'sku','') IS NOT NULL AND p->'stock'<>'{}'),
+      'workers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username,
+              'fleet',webos_files.app_available_to('fleet',a.subject)) ORDER BY a.username),'[]')
+        FROM (SELECT owner AS subject FROM webos_business.ownership
+                WHERE business=team AND until_at IS NULL
+              UNION SELECT person FROM webos_business.appointment
+                WHERE business=team AND scope=team AND duty='work' AND until_at IS NULL) roster
+        JOIN webos_identity.account a USING(subject)
+        WHERE NOT a.disabled AND webos_files.app_available_to('inventory',a.subject)));
+END $$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_plan(wanted uuid,team uuid,item_id uuid,expected text,
+    from_location text,to_location text,send_worker text,driver text,receive_worker text,lines jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); f webos_files.current_app_project;
+    former webos_inventory.branch_transfer; data jsonb; src jsonb; dst jsonb; p jsonb; entry record; units bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_inventory.replenish_buyer(team,who) OR send_worker=receive_worker OR from_location=to_location
+       OR NOT webos_inventory.branch_transfer_worker(team,send_worker)
+       OR NOT webos_inventory.branch_transfer_worker(team,driver)
+       OR NOT webos_inventory.branch_transfer_worker(team,receive_worker)
+       OR NOT webos_files.app_available_to('fleet',driver) THEN
+        RAISE EXCEPTION 'Choose distinct branches, two storekeepers and a Fleet operator for the same business' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO former FROM webos_inventory.branch_transfer t WHERE t.id=wanted;
+    IF FOUND THEN
+        IF (former.business,former.manager,former.stockroom,former.origin,former.destination,
+            former.sender,former.carrier,former.receiver,(SELECT token FROM webos_exchange.revision_info WHERE revision=former.planned_revision))
+            IS DISTINCT FROM (team,who,item_id,from_location,to_location,send_worker,driver,receive_worker,expected)
+          OR (SELECT jsonb_agg(jsonb_build_object('product',l.product,'quantity',l.thousandths/1000.0) ORDER BY l.position)
+              FROM webos_inventory.branch_transfer_line l WHERE l.transfer=wanted) IS DISTINCT FROM lines THEN
+            RAISE EXCEPTION 'This transfer identifier already records a different plan' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_inventory.branch_transfer_details(wanted);
+    END IF;
+    f:=webos_inventory.replenish_book(team,who,item_id,expected);
+    data:=webos_inventory.read_native(who,f.id,f.ordinal)#>'{backup,data}';
+    SELECT l INTO src FROM jsonb_array_elements(data->'locations') l WHERE l->>'id'=from_location;
+    SELECT l INTO dst FROM jsonb_array_elements(data->'locations') l WHERE l->>'id'=to_location;
+    IF src IS NULL OR dst IS NULL OR src->>'name'=dst->>'name' THEN
+        RAISE EXCEPTION 'Choose two separately named branch locations in the saved stockroom' USING ERRCODE='22023';
+    END IF;
+    PERFORM webos_teams.bind_app_project(team,item_id,expected,'inventory/1-json-1');
+    IF jsonb_typeof(lines) IS DISTINCT FROM 'array' OR jsonb_array_length(lines) NOT BETWEEN 1 AND 100 THEN
+        RAISE EXCEPTION 'Enter one to 100 stock lines' USING ERRCODE='22023';
+    END IF;
+    INSERT INTO webos_inventory.branch_transfer(id,business,manager,sender,carrier,receiver,stockroom,planned_revision,
+          origin,origin_name,destination,destination_name)
+    VALUES(wanted,team,who,send_worker,driver,receive_worker,item_id,webos_exchange.reference(who,f.id,f.ordinal),
+           from_location,src->>'name',to_location,dst->>'name');
+    FOR entry IN SELECT v,n FROM jsonb_array_elements(lines) WITH ORDINALITY a(v,n) LOOP
+        SELECT x INTO p FROM jsonb_array_elements(data->'products') x WHERE x->>'id'=entry.v->>'product'
+            AND x->'archived' IS DISTINCT FROM 'true' AND x->>'kit' IS DISTINCT FROM 'sell' AND nullif(x->>'sku','') IS NOT NULL;
+        IF p IS NULL THEN RAISE EXCEPTION 'Choose a current stocked SKU' USING ERRCODE='22023'; END IF;
+        units:=webos_inventory.units(entry.v->'quantity',p->>'unit'='each');
+        IF units<=0 OR units>coalesce((p->'stock'->>from_location)::numeric,0)*1000 THEN
+            RAISE EXCEPTION 'The sending branch cannot fill that quantity' USING ERRCODE='WF409';
+        END IF;
+        INSERT INTO webos_inventory.branch_transfer_line
+          VALUES(wanted,entry.n,p->>'id',p->>'sku',p->>'name',p->>'unit',(p->>'trackExpiry')::boolean,units);
+    END LOOP;
+    RETURN webos_inventory.branch_transfer_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_check(t webos_inventory.branch_transfer,doc jsonb) RETURNS void
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE data jsonb:=doc#>'{backup,data}';
+BEGIN
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(data->'locations') l WHERE (l->>'id',l->>'name')=(t.origin,t.origin_name))
+       OR NOT EXISTS(SELECT FROM jsonb_array_elements(data->'locations') l WHERE (l->>'id',l->>'name')=(t.destination,t.destination_name))
+       OR EXISTS(SELECT FROM webos_inventory.branch_transfer_line l WHERE l.transfer=t.id AND NOT EXISTS(
+           SELECT FROM jsonb_array_elements(data->'products') p
+           WHERE (p->>'id',p->>'sku',p->>'unit',(p->>'trackExpiry')::boolean)=(l.product,l.sku,l.unit,l.track_expiry)
+             AND p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell')) THEN
+        RAISE EXCEPTION 'Retain the transfer locations and stock identity until receipt' USING ERRCODE='WF409';
+    END IF;
+END $$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_protect() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE t webos_inventory.branch_transfer; doc jsonb;
+BEGIN
+    FOR t IN SELECT * FROM webos_inventory.branch_transfer b WHERE (b.manager,b.stockroom)=(NEW.subject,NEW.id)
+         AND b.dispatch_stock IS NOT NULL AND b.receipt_stock IS NULL LOOP
+        IF doc IS NULL THEN doc:=webos_inventory.read_native(NEW.subject,NEW.id,NEW.ordinal); END IF;
+        PERFORM webos_inventory.branch_transfer_check(t,doc);
+    END LOOP;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER branch_transfer_protect AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='inventory/1-json-1') EXECUTE FUNCTION webos_inventory.branch_transfer_protect();
+
+-- The native movement removes the earliest physical lots first. Capture those
+-- same dates before dispatch so receiving has no opportunity to substitute them.
+CREATE FUNCTION webos_inventory.branch_transfer_take_lots(product jsonb,location_id text,amount numeric) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    WITH source AS (
+        SELECT lot->>'date' AS expiry,(lot->>'qty')::numeric AS held,ordinal
+        FROM jsonb_array_elements(product->'lots'->location_id) WITH ORDINALITY l(lot,ordinal)
+    ), picked AS (
+        SELECT expiry,ordinal,least(held,greatest(0,amount-coalesce(sum(held) OVER
+            (ORDER BY ordinal ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0))) AS qty FROM source
+    )
+    SELECT coalesce(jsonb_agg(jsonb_build_object('date',expiry,'qty',trim_scale(qty)) ORDER BY ordinal),'[]')
+    FROM picked WHERE qty>0
+$$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_put_lots(original jsonb,received jsonb,location_id text) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_agg(jsonb_build_object('date',expiry,'qty',trim_scale(qty)) ORDER BY nullif(expiry,'') COLLATE "C")
+    FROM (SELECT lot->>'date' AS expiry,sum((lot->>'qty')::numeric) AS qty
+        FROM jsonb_array_elements(coalesce(original->'lots'->location_id,'[]')||received) lot
+        GROUP BY lot->>'date') dates
+$$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_movement(t webos_inventory.branch_transfer,who text,receiving boolean,
+    stamp timestamptz) RETURNS jsonb LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE f webos_files.current_app_project; doc jsonb; l webos_inventory.branch_transfer_line; product record;
+    revised jsonb; carried jsonb:='{}'; lots jsonb; activity jsonb:='[]'; amount numeric;
+    main_location text:=CASE WHEN receiving THEN t.destination ELSE t.origin END;
+    at_ms bigint:=floor(extract(epoch FROM stamp)*1000)::bigint; accepted_ref bigint;
+    process text:=CASE WHEN receiving THEN 'receipt' ELSE 'dispatch' END;
+    zone_name text;
+BEGIN
+    f:=webos_inventory.wholesale_source(t.manager,t.business,t.stockroom,NULL,'inventory/1-json-1');
+    doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+    PERFORM webos_inventory.branch_transfer_check(t,doc);
+    SELECT coalesce(nullif(x->>'timeZone',''),'UTC') INTO STRICT zone_name
+        FROM jsonb_array_elements(doc#>'{backup,data,locations}') x WHERE x->>'id'=main_location;
+    FOR l IN SELECT * FROM webos_inventory.branch_transfer_line b WHERE b.transfer=t.id ORDER BY b.position LOOP
+        SELECT p.value,p.n INTO STRICT product FROM jsonb_array_elements(doc#>'{backup,data,products}')
+            WITH ORDINALITY p(value,n) WHERE p.value->>'id'=l.product;
+        amount:=l.thousandths/1000.0;
+        IF receiving THEN
+            revised:=webos_inventory.apply_movement(product.value,main_location,amount,at_ms);
+            IF l.track_expiry THEN
+                lots:=webos_inventory.branch_transfer_put_lots(product.value,t.dispatched_lots->l.product,main_location);
+                revised:=jsonb_set(revised,ARRAY['lots',main_location],lots);
+            END IF;
+        ELSE
+            IF l.track_expiry THEN
+                lots:=webos_inventory.branch_transfer_take_lots(product.value,main_location,amount);
+                IF (SELECT sum((lot->>'qty')::numeric) FROM jsonb_array_elements(lots) lot) IS DISTINCT FROM amount THEN
+                    RAISE EXCEPTION 'The sending branch cannot fill this transfer' USING ERRCODE='WF409';
+                END IF;
+                carried:=carried||jsonb_build_object(l.product,lots);
+            END IF;
+            revised:=webos_inventory.apply_movement(product.value,main_location,-amount,at_ms);
+        END IF;
+        doc:=jsonb_set(doc,ARRAY['backup','data','products',(product.n-1)::text],revised);
+        activity:=activity||jsonb_build_array(jsonb_build_object('id','branch-'||process||'-'||t.id||'-'||l.position,
+           'at',at_ms,'kind','branch-transfer','productId',l.product,'name',l.name,
+           'unit',l.unit,'quantity',revised->'quantity','delta',CASE WHEN receiving THEN amount ELSE -amount END,
+           'branchTransfer',t.id,'branchTransferPhase',process,'locationId',main_location,
+           'timeZone',zone_name,'localDate',(to_timestamp(at_ms::numeric/1000) AT TIME ZONE zone_name)::date,
+           'locationName',CASE WHEN receiving THEN t.destination_name ELSE t.origin_name END,
+           'note',webos_inventory.branch_transfer_reference(t.id)||' · '||t.origin_name||' → '||t.destination_name));
+    END LOOP;
+    doc:=jsonb_set(doc,'{backup,data,activity}',activity||(doc#>'{backup,data,activity}'));
+    accepted_ref:=webos_inventory.production_stock_edition(f,doc,who,stamp);
+    RETURN jsonb_build_object('edition',accepted_ref,'lots',carried);
+END $$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_dispatch(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); t webos_inventory.branch_transfer;
+    movement jsonb; stamp timestamptz;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    t:=webos_inventory.branch_transfer_access(wanted,who,'sender');
+    IF t.canceled_at IS NOT NULL THEN RAISE EXCEPTION 'The manager canceled this plan' USING ERRCODE='WF409'; END IF;
+    IF t.dispatch_stock IS NULL THEN
+        stamp:=clock_timestamp();
+        movement:=webos_inventory.branch_transfer_movement(t,who,false,stamp);
+        UPDATE webos_inventory.branch_transfer SET dispatch_stock=(movement->>'edition')::bigint,
+             dispatched_at=stamp,dispatched_lots=movement->'lots' WHERE id=t.id;
+    END IF;
+    RETURN webos_inventory.branch_transfer_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_fleet(wanted uuid,action text,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); t webos_inventory.branch_transfer; f webos_files.current_app_project;
+    matched record; pinned bigint; prior bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    t:=webos_inventory.branch_transfer_access(wanted,who,'carrier');
+    IF action IS NULL OR action NOT IN ('departed','delivered') THEN RAISE EXCEPTION 'Choose a Fleet event' USING ERRCODE='22023'; END IF;
+    IF t.dispatch_stock IS NULL OR (action='delivered' AND t.departure_revision IS NULL) THEN
+        RAISE EXCEPTION 'Record the sending handoff and the Fleet departure first' USING ERRCODE='WF409';
+    END IF;
+    prior:=CASE WHEN action='departed' THEN t.departure_revision ELSE t.delivery_revision END;
+    IF prior IS NOT NULL THEN
+        IF t.fleet_project IS DISTINCT FROM project_id OR
+           (SELECT token FROM webos_exchange.revision_info WHERE revision=prior) IS DISTINCT FROM expected THEN
+            RAISE EXCEPTION 'This transfer already links its signed Fleet event' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_inventory.branch_transfer_details(wanted);
+    END IF;
+    f:=webos_inventory.wholesale_source(who,t.business,project_id,expected,'fleet/1-json-1');
+    BEGIN
+        SELECT DISTINCT ON (d.depot,d.identity)
+            d.depot,d.identity,(e.attributes->>'at')::timestamptz AS occurred INTO STRICT matched
+        FROM webos_fleet.fact_delivery_stop d JOIN webos_fleet.fact_delivery_event e
+           ON (e.home,e.item,e.depot,e.identity[1:4])=(d.home,d.item,d.depot,d.identity)
+        JOIN webos_files.revision r ON (r.subject,r.id,r.ordinal)=(e.home,e.item,e.since) AND r.actor=who
+        WHERE (d.home,d.item,d.attributes->>'orderRef',d.attributes->>'destination')
+            =(who,f.id,webos_inventory.branch_transfer_reference(t.id),t.destination_name)
+           AND d.since<=f.ordinal AND (d.until IS NULL OR f.ordinal<d.until)
+           AND e.since<=f.ordinal AND (e.until IS NULL OR f.ordinal<e.until)
+           AND e.attributes->>'kind'=action AND r.accepted_at>=t.dispatched_at
+           AND (e.attributes->>'at')::timestamptz>=date_trunc('milliseconds',t.dispatched_at)
+           AND (e.attributes->>'at')::timestamptz<=r.accepted_at+interval '2 minutes'
+           AND (action='departed' OR ((f.id,d.depot,d.identity)=(t.fleet_project,t.fleet_depot,t.fleet_stop)
+              AND (e.attributes->>'at')::timestamptz>t.departure_event))
+        ORDER BY d.depot,d.identity,occurred;
+    EXCEPTION WHEN no_data_found OR too_many_rows THEN
+        RAISE EXCEPTION 'Save one signed Fleet event for this transfer, destination and stop' USING ERRCODE='WF409';
+    END;
+    pinned:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    IF action='departed' THEN
+        UPDATE webos_inventory.branch_transfer SET fleet_project=f.id,fleet_depot=matched.depot,
+            fleet_stop=matched.identity,departure_revision=pinned,departure_event=matched.occurred WHERE id=t.id;
+    ELSE
+        UPDATE webos_inventory.branch_transfer SET delivery_revision=pinned,delivery_event=matched.occurred WHERE id=t.id;
+    END IF;
+    RETURN webos_inventory.branch_transfer_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_receive(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); t webos_inventory.branch_transfer;
+    movement jsonb; stamp timestamptz;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    t:=webos_inventory.branch_transfer_access(wanted,who,'receiver');
+    IF t.delivery_revision IS NULL THEN RAISE EXCEPTION 'Wait for the signed Fleet delivery' USING ERRCODE='WF409'; END IF;
+    IF t.receipt_stock IS NULL THEN
+        stamp:=clock_timestamp();
+        movement:=webos_inventory.branch_transfer_movement(t,who,true,stamp);
+        UPDATE webos_inventory.branch_transfer SET receipt_stock=(movement->>'edition')::bigint,received_at=stamp WHERE id=t.id;
+    END IF;
+    RETURN webos_inventory.branch_transfer_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.branch_transfer_cancel(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); t webos_inventory.branch_transfer;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    t:=webos_inventory.branch_transfer_access(wanted,who,'manager');
+    IF t.dispatch_stock IS NOT NULL THEN RAISE EXCEPTION 'Receive goods in transit before closing the route' USING ERRCODE='WF409'; END IF;
+    UPDATE webos_inventory.branch_transfer SET canceled_at=clock_timestamp() WHERE id=t.id AND canceled_at IS NULL;
+    RETURN webos_inventory.branch_transfer_details(wanted);
+END $$;
+
+REVOKE ALL ON webos_inventory.branch_transfer,webos_inventory.branch_transfer_line FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_inventory.branch_transfer_worker(uuid,text),
+    webos_inventory.branch_transfer_roles(webos_inventory.branch_transfer,text),webos_inventory.branch_transfer_access(uuid,text,text),
+    webos_inventory.branch_transfer_state(webos_inventory.branch_transfer),webos_inventory.branch_transfer_reference(uuid),
+    webos_inventory.branch_transfer_list(),webos_inventory.branch_transfer_details(uuid),
+    webos_inventory.branch_transfer_options(uuid,uuid,text),webos_inventory.branch_transfer_plan(uuid,uuid,uuid,text,text,text,text,text,text,jsonb),
+    webos_inventory.branch_transfer_check(webos_inventory.branch_transfer,jsonb),webos_inventory.branch_transfer_protect(),
+    webos_inventory.branch_transfer_take_lots(jsonb,text,numeric),webos_inventory.branch_transfer_put_lots(jsonb,jsonb,text),
+    webos_inventory.branch_transfer_movement(webos_inventory.branch_transfer,text,boolean,timestamptz),
+    webos_inventory.branch_transfer_dispatch(uuid),webos_inventory.branch_transfer_fleet(uuid,text,uuid,text),
+    webos_inventory.branch_transfer_receive(uuid),webos_inventory.branch_transfer_cancel(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_inventory.branch_transfer_list(),webos_inventory.branch_transfer_details(uuid),
+    webos_inventory.branch_transfer_options(uuid,uuid,text),webos_inventory.branch_transfer_plan(uuid,uuid,uuid,text,text,text,text,text,text,jsonb),
+    webos_inventory.branch_transfer_dispatch(uuid),webos_inventory.branch_transfer_fleet(uuid,text,uuid,text),
+    webos_inventory.branch_transfer_receive(uuid),webos_inventory.branch_transfer_cancel(uuid) TO :"files_role";
+
+COMMIT;

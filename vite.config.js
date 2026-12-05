@@ -18,6 +18,7 @@ export default defineConfig({
       add('quality-recalls.mjs');
       add('wholesale-orders.mjs');
       add('count-approvals.mjs');
+      add('branch-transfers.mjs');
       for (const folder of ['legal']) for (const name of readdirSync(join('public',folder))) add(folder+'/'+name);
     },
   }],

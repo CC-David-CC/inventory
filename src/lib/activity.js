@@ -17,6 +17,7 @@ export const ACTIVITY_KINDS = [
   { key: 'remove', label: 'Removed', icon: 'packageMinus' },
   { key: 'recount', label: 'Recounted', icon: 'clipboard' },
   { key: 'move', label: 'Moved', icon: 'move' },
+  { key: 'branch-transfer', label: 'Branch transfer', icon: 'move' },
   { key: 'create', label: 'Created', icon: 'plus' },
   { key: 'archive', label: 'Archived', icon: 'archive' },
   { key: 'restore', label: 'Restored', icon: 'archiveRestore' },
@@ -87,6 +88,7 @@ export function activityLabel(a) {
   switch (a.kind) {
     case 'add': return `Received${at}, now ${qty} on hand`;
     case 'remove': return `${removalVerb(a.reason)}${at}, now ${qty} on hand`;
+    case 'branch-transfer': return a.branchTransferPhase === 'receipt' ? 'Branch receipt' + at : 'Branch dispatch' + at;
     case 'recount': return `Recounted${at} to ${qty}`;
     case 'move': {
       const verb = a.correctsTransferId ? 'Returned' : 'Moved';

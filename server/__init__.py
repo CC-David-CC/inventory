@@ -97,6 +97,21 @@ COUNT_FIELDS = {
 COUNT_WRITES = ('count-connect', 'count-submit', 'count-decide')
 
 
+TRANSFER_SOURCE = ('business', 'project', 'revision')
+TRANSFER_FIELDS = {
+    'branch-transfer-list': (),
+    'branch-transfer-details': ('transfer',),
+    'branch-transfer-options': TRANSFER_SOURCE,
+    'branch-transfer-plan': ('transfer', *TRANSFER_SOURCE, 'origin', 'destination', 'sender', 'carrier', 'receiver', 'lines'),
+    'branch-transfer-dispatch': ('transfer',),
+    'branch-transfer-fleet': ('transfer', 'phase', 'project', 'revision'),
+    'branch-transfer-receive': ('transfer',),
+    'branch-transfer-cancel': ('transfer',),
+}
+TRANSFER_WRITES = ('branch-transfer-plan', 'branch-transfer-dispatch', 'branch-transfer-fleet',
+                   'branch-transfer-receive', 'branch-transfer-cancel')
+
+
 def identifier(value):
     try:
         if isinstance(value, str) and str(UUID(value)) == value:
@@ -338,6 +353,36 @@ def count_value(request, field):
     raise Denied('Review the stock count form')
 
 
+def branch_transfer_value(request, field):
+    value = request[field]
+    if field in ('business', 'project', 'transfer'):
+        return UUID(identifier(value))
+    if field == 'revision':
+        project_revision(identifier(request['project']), value)
+        return value
+    if field in ('sender', 'carrier', 'receiver') and isinstance(value, str) and value.startswith('user:'):
+        identifier(value[5:])
+        return value
+    if field in ('origin', 'destination') and isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', value):
+        return value
+    if field == 'phase' and value in ('departed', 'delivered'):
+        return value
+    if field == 'lines' and isinstance(value, list) and 1 <= len(value) <= 100:
+        lines = []
+        products = set()
+        for entry in value:
+            if not isinstance(entry, dict):
+                raise Denied('Choose an item and quantity for each transfer line')
+            exact(entry, ('product', 'quantity'))
+            product = entry['product']
+            if not isinstance(product, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', product) or product in products:
+                raise Denied('Choose each stock item once')
+            products.add(product)
+            lines.append({'product':product, 'quantity':production_quantity(entry['quantity'], .001)})
+        return Jsonb(lines)
+    raise Denied('Review the branch transfer form')
+
+
 def workflow_request(store, principal, request, fields, value, writes):
     operation = request['operation']
     exact(request,('resource','operation',*fields))
@@ -375,6 +420,11 @@ def dispatch(store, principal, request):
     if operation in COUNT_FIELDS:
         result = workflow_request(store, principal, request, COUNT_FIELDS[operation], count_value, COUNT_WRITES)
         if operation == 'count-decide':
+            notify(store, principal)
+        return result
+    if operation in TRANSFER_FIELDS:
+        result = workflow_request(store, principal, request, TRANSFER_FIELDS[operation], branch_transfer_value, TRANSFER_WRITES)
+        if operation in ('branch-transfer-dispatch', 'branch-transfer-receive'):
             notify(store, principal)
         return result
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:

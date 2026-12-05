@@ -169,6 +169,14 @@ describe('mergeEntries', () => {
 });
 
 describe('labels', () => {
+  it('distinguishes dispatch and receipt under the same branch-transfer filter', () => {
+    const dispatch = e({ kind: 'branch-transfer', branchTransferPhase: 'dispatch', locationName: 'Central' });
+    const receipt = e({ kind: 'branch-transfer', branchTransferPhase: 'receipt', locationName: 'South' });
+    expect(activityLabel(dispatch)).toBe('Branch dispatch at Central');
+    expect(activityLabel(receipt)).toBe('Branch receipt at South');
+    expect(kindLabel(dispatch.kind)).toBe('Branch transfer');
+  });
+
   it('describes each kind', () => {
     expect(activityLabel(e({ kind: 'add', quantity: 12 }))).toBe('Received, now 12 units on hand');
     expect(activityLabel(e({ kind: 'remove', quantity: 1 }))).toBe('Removed, now 1 unit on hand');

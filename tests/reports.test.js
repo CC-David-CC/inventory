@@ -46,6 +46,18 @@ describe('snapshots', () => {
 });
 
 describe('movement', () => {
+  it('keeps branch dispatch and receipt out of demand and supplier movements', () => {
+    const entries = [
+      entry({ kind: 'branch-transfer', branchTransferPhase: 'dispatch', delta: -4 }),
+      entry({ kind: 'branch-transfer', branchTransferPhase: 'receipt', delta: 4 }),
+      entry({ kind: 'remove', reason: 'sold', delta: -1 }),
+    ];
+    expect(movementByProduct(entries, { now })).toEqual([
+      { productId: 'p1', name: 'Mouse', unit: 'each', in: 0, out: 1 },
+    ]);
+    expect(topMovers(entries, { now })[0].out).toBe(1);
+  });
+
   const entries = [
     entry({ productId: 'a', name: 'A', delta: -5, at: daysAgo(1) }),
     entry({ productId: 'a', name: 'A', delta: 12, kind: 'add', at: daysAgo(2) }),
