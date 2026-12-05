@@ -366,7 +366,7 @@ CREATE FUNCTION webos_inventory.market_inspect(wanted uuid,accepted_value intege
     rejected_grade_value text,observation text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE who text:=webos_inventory.market_actor('replace'); t webos_inventory.market_trade; a webos_inventory.market_acceptance;
-    prior webos_inventory.market_receipt; stamp timestamptz:=clock_timestamp(); measured_milli bigint;
+    prior webos_inventory.market_receipt; stamp timestamptz; measured_milli bigint;
     sent bigint; received bigint; lots jsonb:='[]'; shifted jsonb; original record;
     producer_delivery jsonb; buyer_delivery jsonb; name text; edition text; body bytea;
 BEGIN
@@ -389,6 +389,7 @@ BEGIN
        OR NOT webos_inventory.market_buyer(t.business,t.buyer) THEN
         RAISE EXCEPTION 'Both trading accounts must still represent their original stockrooms' USING ERRCODE='42501'; END IF;
     PERFORM webos_records.exchange_actor();
+    stamp:=clock_timestamp();
     IF accepted_value>0 THEN
         shifted:=webos_inventory.market_move(t,a,who,measured_milli/1000.0,accepted_value,false,'[]',stamp);
         sent:=(shifted->>'revision')::bigint;
