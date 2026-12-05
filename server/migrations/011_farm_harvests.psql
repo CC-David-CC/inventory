@@ -1,0 +1,350 @@
+BEGIN;
+
+CREATE TABLE webos_inventory.farm_batch (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_business.workspace,
+    manager text NOT NULL REFERENCES webos_identity.subject,
+    keeper text NOT NULL REFERENCES webos_identity.subject,
+    stockroom uuid NOT NULL,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    work text NOT NULL,
+    destination text NOT NULL,
+    manifest jsonb NOT NULL,
+    digest text NOT NULL CHECK(digest ~ '^[a-f0-9]{64}$'),
+    offered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    canceled_at timestamptz,
+    CHECK(manager<>keeper)
+);
+CREATE UNIQUE INDEX farm_batch_one_open_work ON webos_inventory.farm_batch(manager,stockroom,work)
+    WHERE canceled_at IS NULL;
+CREATE INDEX farm_batch_keeper ON webos_inventory.farm_batch(keeper,offered_at);
+CREATE TABLE webos_inventory.farm_receipt (
+    batch uuid PRIMARY KEY REFERENCES webos_inventory.farm_batch,
+    received bigint NOT NULL UNIQUE REFERENCES webos_exchange.file_revision,
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    signed_at timestamptz NOT NULL
+);
+ALTER TABLE webos_inventory.farm_batch ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.farm_receipt ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_inventory.farm_keeper(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.allowed(team,team,who,'work')
+        AND webos_files.app_available_to('inventory',who)
+        AND EXISTS(SELECT FROM webos_identity.account WHERE subject=who AND NOT disabled);
+$$;
+
+-- Estate work supplies the quantities and already verifies the native parcel
+-- and asset. Restrict its exact signed visit editions to the selected business.
+CREATE FUNCTION webos_inventory.farm_work(team uuid,who text,data jsonb)
+RETURNS TABLE(facts jsonb,lines jsonb)
+LANGUAGE sql STABLE SET search_path=pg_catalog SET jit=off AS $$
+    WITH history AS MATERIALIZED (SELECT a FROM webos_inventory.estate_history(data) a)
+    SELECT h.a, (SELECT coalesce(jsonb_agg(l.a ORDER BY l.a->>'id'),'[]')
+          FROM history l WHERE l.a->>'estateWorkId'=h.a->>'id')
+    FROM history h
+    JOIN webos_exchange.file_revision f
+      ON (f.owner_subject,f.item,f.ordinal)=(who,split_part(h.a#>>'{work,visitRevision}','.',1)::uuid,
+                                             split_part(h.a#>>'{work,visitRevision}','.',2)::bigint)
+    JOIN webos_field_service.visit_receipt r ON r.accepted=f.revision
+    JOIN webos_field_service.visit_assignment a ON a.id=r.assignment AND a.business=team
+    WHERE h.a->>'kind'='estate-work';
+$$;
+
+CREATE FUNCTION webos_inventory.farm_amounts(lines jsonb) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object('product',r.product,'name',r.name,'unit',r.unit,
+        'gross',r.gross,'loss',r.loss,'saleable',r.gross-r.loss) ORDER BY r.product,r.unit),'[]')
+    FROM (
+        SELECT l->>'productId' AS product,max(l->>'name') AS name,l->>'unit' AS unit,
+            coalesce(sum((l->>'delta')::numeric) FILTER(WHERE l->>'estateMovement'='harvest'),0) AS gross,
+            coalesce(sum(-(l->>'delta')::numeric) FILTER(WHERE l->>'estateMovement'='loss'),0) AS loss
+        FROM jsonb_array_elements(lines) l
+        WHERE l->>'estateMovement' IN ('harvest','loss')
+        GROUP BY l->>'productId',l->>'unit'
+    ) r;
+$$;
+
+CREATE FUNCTION webos_inventory.farm_access(wanted uuid,who text) RETURNS webos_inventory.farm_batch
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE b webos_inventory.farm_batch;
+BEGIN
+    SELECT * INTO b FROM webos_inventory.farm_batch f WHERE f.id=wanted;
+    IF b.id IS NULL OR NOT ((b.manager=who AND webos_inventory.replenish_buyer(b.business,who))
+          OR (b.keeper=who AND webos_inventory.farm_keeper(b.business,who))) THEN
+        RAISE EXCEPTION 'Harvest handoff is unavailable' USING ERRCODE='42501';
+    END IF;
+    RETURN b;
+END $$;
+
+CREATE FUNCTION webos_inventory.farm_batch_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); b webos_inventory.farm_batch;
+BEGIN
+    b:=webos_inventory.farm_access(wanted,who);
+    RETURN b.manifest||jsonb_build_object('id',b.id,'digest',b.digest,'manager',b.manager=who,
+        'offeredAt',b.offered_at,'canceledAt',b.canceled_at,'receipt',(
+        SELECT jsonb_build_object('signedAt',r.signed_at,'receivedRevision',f.item::text||'.'||f.ordinal,
+            'signedBy',a.username) FROM webos_inventory.farm_receipt r
+        JOIN webos_exchange.file_revision f ON f.revision=r.received
+        JOIN webos_identity.account a ON a.subject=r.actor WHERE r.batch=b.id));
+END $$;
+
+CREATE FUNCTION webos_inventory.farm_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read');
+BEGIN
+    RETURN jsonb_build_object('businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name)
+        ORDER BY b.name,b.id),'[]') FROM webos_teams.business b WHERE webos_inventory.replenish_buyer(b.id,who)),
+        'batches',(SELECT coalesce(jsonb_agg(webos_inventory.farm_batch_details(b.id)
+        ORDER BY b.offered_at DESC,b.id),'[]') FROM (
+            SELECT f.id,f.offered_at FROM webos_inventory.farm_batch f
+            WHERE (f.manager=who AND webos_inventory.replenish_buyer(f.business,who))
+               OR (f.keeper=who AND webos_inventory.farm_keeper(f.business,who))
+            ORDER BY f.offered_at DESC,f.id LIMIT 100
+        ) b));
+END $$;
+
+CREATE FUNCTION webos_inventory.farm_options(team uuid,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read');
+    book webos_files.current_app_project:=webos_inventory.replenish_book(team,who,item_id,expected);
+    data jsonb:=webos_inventory.read_native(who,book.id,book.ordinal)#>'{backup,data}';
+BEGIN
+    RETURN jsonb_build_object('locations',data->'locations',
+        'work',(SELECT coalesce(jsonb_agg(w.facts||jsonb_build_object('amounts',webos_inventory.farm_amounts(w.lines),
+            'batch',b.id) ORDER BY w.facts#>>'{work,day}' DESC,w.facts->>'name',w.facts->>'id'),'[]')
+            FROM webos_inventory.farm_work(team,who,data) w LEFT JOIN webos_inventory.farm_batch b
+              ON (b.manager,b.stockroom,b.work)=(who,item_id,w.facts->>'id') AND b.canceled_at IS NULL
+            WHERE w.facts#>>'{work,targetKind}' IN ('plot','enclosure')),
+        'keepers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+            FROM webos_teams.member m JOIN webos_identity.account a ON a.subject=m.subject
+            WHERE m.business=team AND a.subject<>who AND webos_inventory.farm_keeper(team,a.subject)));
+END $$;
+
+CREATE FUNCTION webos_inventory.farm_offer(wanted uuid,team uuid,item_id uuid,expected text,work_id text,to_id text,keeper_id text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); b webos_inventory.farm_batch;
+    book webos_files.current_app_project; data jsonb; job record; from_bin jsonb; to_bin jsonb;
+    quantities jsonb; packet jsonb; expected_line jsonb; available numeric; reserved numeric; source_ref bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_inventory.replenish_buyer(team,who) OR keeper_id=who OR NOT webos_inventory.farm_keeper(team,keeper_id) THEN
+        RAISE EXCEPTION 'Choose a different, appointed storekeeper' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO b FROM webos_inventory.farm_batch f WHERE f.id=wanted;
+    IF FOUND THEN
+        IF (b.manager,b.business,b.stockroom,b.work,b.destination,b.keeper,b.manifest->>'sourceRevision')
+           IS DISTINCT FROM (who,team,item_id,work_id,to_id,keeper_id,expected) THEN
+            RAISE EXCEPTION 'The harvest reference already has different terms' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_inventory.farm_batch_details(wanted);
+    END IF;
+    book:=webos_inventory.replenish_book(team,who,item_id,expected);
+    data:=webos_inventory.read_native(who,book.id,book.ordinal)#>'{backup,data}';
+    SELECT * INTO job FROM webos_inventory.farm_work(team,who,data) w
+        WHERE w.facts->>'id'=work_id AND w.facts#>>'{work,targetKind}' IN ('plot','enclosure');
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose accepted plot or herd work' USING ERRCODE='WF409'; END IF;
+    SELECT l INTO from_bin FROM jsonb_array_elements(data->'locations') l WHERE l->>'id'=job.facts->>'locationId';
+    SELECT l INTO to_bin FROM jsonb_array_elements(data->'locations') l WHERE l->>'id'=to_id;
+    IF from_bin IS NULL OR to_bin IS NULL OR (from_bin->>'id')=to_id THEN
+        RAISE EXCEPTION 'Choose a store different from the harvest staging location' USING ERRCODE='WF409';
+    END IF;
+    IF EXISTS(SELECT FROM webos_inventory.farm_batch f
+        WHERE (f.manager,f.stockroom,f.work)=(who,item_id,work_id) AND f.canceled_at IS NULL) THEN
+        RAISE EXCEPTION 'This harvest already has a handoff' USING ERRCODE='WF409';
+    END IF;
+    quantities:=webos_inventory.farm_amounts(job.lines);
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(quantities) l WHERE (l->>'saleable')::numeric>0)
+        OR EXISTS(SELECT FROM jsonb_array_elements(quantities) l WHERE (l->>'saleable')::numeric<0) THEN
+        RAISE EXCEPTION 'Record measured harvest and its losses before dispatch' USING ERRCODE='WF409';
+    END IF;
+    FOR expected_line IN SELECT l FROM jsonb_array_elements(quantities) l WHERE (l->>'saleable')::numeric>0 LOOP
+        SELECT coalesce((p->'stock'->>(from_bin->>'id'))::numeric,0) INTO available
+        FROM jsonb_array_elements(data->'products') p
+        WHERE (p->>'id',p->>'unit')=(expected_line->>'product',expected_line->>'unit')
+            AND p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell';
+        SELECT coalesce(sum((l->>'saleable')::numeric),0) INTO reserved FROM webos_inventory.farm_batch f
+            CROSS JOIN LATERAL jsonb_array_elements(f.manifest->'amounts') l
+            WHERE (f.manager,f.stockroom,f.manifest->>'from')=(who,item_id,from_bin->>'id')
+                AND f.canceled_at IS NULL AND l->>'product'=expected_line->>'product'
+                AND NOT EXISTS(SELECT FROM webos_inventory.farm_receipt r WHERE r.batch=f.id);
+        IF available IS NULL OR (expected_line->>'saleable')::numeric+reserved>available THEN
+            RAISE EXCEPTION 'The staging location does not have the unassigned saleable output' USING ERRCODE='WF409';
+        END IF;
+    END LOOP;
+    source_ref:=webos_exchange.reference(who,book.id,book.ordinal);
+    packet:=jsonb_build_object('work',job.facts->'work','operation',job.facts->'name','sourceRevision',expected,
+        'from',from_bin->'id','fromName',from_bin->'name','destination',to_id,'destinationName',to_bin->'name',
+        'amounts',quantities,'keeper',(SELECT username FROM webos_identity.account WHERE subject=keeper_id));
+    INSERT INTO webos_inventory.farm_batch(id,business,manager,keeper,stockroom,source,work,destination,manifest,digest)
+        VALUES(wanted,team,who,keeper_id,item_id,source_ref,work_id,to_id,packet,encode(sha256(convert_to(packet::text,'UTF8')),'hex'));
+    RETURN webos_inventory.farm_batch_details(wanted);
+END $$;
+
+-- Use the same first-expiring stock rule as native Inventory and preserve
+-- the dates taken from staging when adding those lots to the store.
+CREATE FUNCTION webos_inventory.farm_transfer(product jsonb,from_id text,to_id text,amount numeric,stamp bigint)
+RETURNS TABLE(changed jsonb,lots jsonb) LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE after_source jsonb; to_lots jsonb;
+BEGIN
+    after_source:=webos_inventory.apply_movement(product,from_id,-amount,stamp);
+    changed:=webos_inventory.apply_movement(after_source,to_id,amount,stamp);
+    IF product->'trackExpiry'='true' THEN
+        WITH taken AS (
+            SELECT before->>'date' AS expiry,(before->>'qty')::numeric-coalesce((SELECT (after->>'qty')::numeric
+                FROM jsonb_array_elements(after_source->'lots'->from_id) after WHERE after->>'date'=before->>'date'),0) AS quantity
+            FROM jsonb_array_elements(product->'lots'->from_id) before
+        )
+        SELECT jsonb_agg(jsonb_build_object('date',expiry,'qty',quantity) ORDER BY nullif(expiry,'') COLLATE "C")
+            INTO lots FROM taken WHERE quantity>0;
+        WITH merged AS (
+            SELECT l->>'date' AS expiry,sum((l->>'qty')::numeric) AS quantity
+            FROM jsonb_array_elements(coalesce(product->'lots'->to_id,'[]')||lots) l GROUP BY l->>'date'
+        )
+        SELECT jsonb_agg(jsonb_build_object('date',expiry,'qty',quantity) ORDER BY nullif(expiry,'') COLLATE "C")
+            INTO to_lots FROM merged;
+        changed:=jsonb_set(changed,ARRAY['lots',to_id],to_lots);
+    END IF;
+    RETURN NEXT;
+END $$;
+
+CREATE FUNCTION webos_inventory.farm_receive(wanted uuid,reviewed text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); b webos_inventory.farm_batch;
+    book webos_files.current_app_project; spec webos_files.project_codec;
+    doc jsonb; line jsonb; event jsonb; events jsonb:='[]'; product record; moved record;
+    from_id text; from_bin jsonb; to_bin jsonb; amount numeric; revision bigint; body bytea;
+    stamp timestamptz:=clock_timestamp(); at_ms bigint:=floor(extract(epoch FROM stamp)*1000)::bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    b:=webos_inventory.farm_access(wanted,who);
+    IF b.keeper<>who THEN RAISE EXCEPTION 'Only the named storekeeper can receive' USING ERRCODE='42501'; END IF;
+    IF b.canceled_at IS NOT NULL OR b.digest IS DISTINCT FROM reviewed THEN
+        RAISE EXCEPTION 'Reopen the current harvest handoff and review its quantities' USING ERRCODE='WF409';
+    END IF;
+    IF EXISTS(SELECT FROM webos_inventory.farm_receipt r WHERE r.batch=wanted) THEN
+        RETURN webos_inventory.farm_batch_details(wanted);
+    END IF;
+    SELECT p.* INTO book FROM webos_files.current_app_project p WHERE
+        (p.subject,p.id,p.codec)=(b.manager,b.stockroom,'inventory/1-json-1');
+    IF book.id IS NULL OR NOT webos_inventory.replenish_buyer(b.business,b.manager)
+        OR EXISTS(SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(b.manager,b.stockroom)
+            AND p.business<>b.business) THEN
+        RAISE EXCEPTION 'The original farm stockroom is unavailable' USING ERRCODE='WF409';
+    END IF;
+    doc:=webos_inventory.read_native(book.subject,book.id,book.ordinal);
+    from_id:=b.manifest->>'from';
+    SELECT l INTO from_bin FROM jsonb_array_elements(doc#>'{backup,data,locations}') l WHERE l->>'id'=from_id;
+    SELECT l INTO to_bin FROM jsonb_array_elements(doc#>'{backup,data,locations}') l WHERE l->>'id'=b.destination;
+    IF (from_bin->>'name',to_bin->>'name') IS DISTINCT FROM (b.manifest->>'fromName',b.manifest->>'destinationName') THEN
+        RAISE EXCEPTION 'The source or destination changed. Ask the manager to reissue the handoff' USING ERRCODE='WF409';
+    END IF;
+    FOR line IN SELECT l FROM jsonb_array_elements(b.manifest->'amounts') l WHERE (l->>'saleable')::numeric>0 LOOP
+        amount:=(line->>'saleable')::numeric;
+        SELECT p.value,p.n INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY p(value,n)
+            WHERE (p.value->>'id',p.value->>'unit')=(line->>'product',line->>'unit')
+              AND p.value->'archived' IS DISTINCT FROM 'true' AND p.value->>'kit' IS DISTINCT FROM 'sell';
+        IF NOT FOUND THEN RAISE EXCEPTION 'The harvest item or unit is unavailable' USING ERRCODE='WF409'; END IF;
+        SELECT * INTO moved FROM webos_inventory.farm_transfer(product.value,from_id,b.destination,amount,at_ms);
+        doc:=jsonb_set(doc,ARRAY['backup','data','products',(product.n-1)::text],moved.changed);
+        event:=jsonb_build_object('id','harvest-'||wanted||'-'||product.n,'at',at_ms,'kind','move','transfer',true,
+            'productId',line->'product','name',product.value->'name','unit',line->'unit','moved',amount,'quantity',moved.changed->'quantity',
+            'locationId',from_id,'locationName',from_bin->'name','toLocationId',b.destination,'toLocationName',to_bin->'name',
+            'note','Harvest '||wanted||' · '||(b.manifest->>'operation'));
+        IF moved.lots IS NOT NULL THEN event:=event||jsonb_build_object('movedLots',moved.lots); END IF;
+        events:=events||jsonb_build_array(event);
+    END LOOP;
+    doc:=jsonb_set(doc,'{backup,data,activity}',events||(doc#>'{backup,data,activity}'));
+    SELECT * INTO STRICT spec FROM webos_files.project_codec WHERE codec=book.codec;
+    revision:=book.ordinal+1;
+    body:=webos_files.write_generated(spec,book.subject,book.id,revision,doc);
+    IF octet_length(body)>33554432 THEN RAISE EXCEPTION 'Farm stockroom exceeds 32 MiB' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_files.check_quota(book.subject,octet_length(body)-book.size,0);
+    INSERT INTO webos_files.revision(subject,id,ordinal,digest,actor,accepted_at,codec,export_size)
+        VALUES(book.subject,book.id,revision,encode(sha256(body),'hex'),who,stamp,book.codec,octet_length(body));
+    INSERT INTO webos_inventory.farm_receipt VALUES(wanted,webos_exchange.reference(book.subject,book.id,revision),who,stamp);
+    RETURN webos_inventory.farm_batch_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.farm_cancel(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); b webos_inventory.farm_batch;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    b:=webos_inventory.farm_access(wanted,who);
+    IF b.manager<>who THEN RAISE EXCEPTION 'Only the farm manager can cancel' USING ERRCODE='42501'; END IF;
+    IF EXISTS(SELECT FROM webos_inventory.farm_receipt r WHERE r.batch=wanted) THEN
+        RAISE EXCEPTION 'The store has already received this harvest' USING ERRCODE='WF409';
+    END IF;
+    UPDATE webos_inventory.farm_batch SET canceled_at=clock_timestamp() WHERE id=wanted AND canceled_at IS NULL;
+    RETURN webos_inventory.farm_batch_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.farm_season(team uuid,item_id uuid,expected text,work_id text,first_day date,last_day date)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read');
+    book webos_files.current_app_project:=webos_inventory.replenish_book(team,who,item_id,expected);
+    data jsonb:=webos_inventory.read_native(who,book.id,book.ordinal)#>'{backup,data}';
+    anchor jsonb; report jsonb;
+BEGIN
+    IF first_day>last_day THEN RAISE EXCEPTION 'The season end must follow its start' USING ERRCODE='22023'; END IF;
+    SELECT w.facts->'work' INTO anchor FROM webos_inventory.farm_work(team,who,data) w
+        WHERE w.facts->>'id'=work_id AND w.facts#>>'{work,targetKind}' IN ('plot','enclosure');
+    IF anchor IS NULL THEN RAISE EXCEPTION 'Choose accepted work for a plot or herd' USING ERRCODE='WF409'; END IF;
+    WITH parcel AS MATERIALIZED (
+        SELECT w.facts,w.lines FROM webos_inventory.farm_work(team,who,data) w
+        WHERE w.facts#>>'{work,parcel}'=anchor->>'parcel'
+          AND (w.facts#>>'{work,day}')::date BETWEEN first_day AND last_day
+    ), selected AS MATERIALIZED (
+        SELECT p.* FROM parcel p WHERE (p.facts#>>'{work,targetKind}',p.facts#>>'{work,target}')
+            =(anchor->>'targetKind',anchor->>'target')
+    ), all_lines AS MATERIALIZED (
+        SELECT l FROM selected w CROSS JOIN LATERAL jsonb_array_elements(w.lines) l
+    ), accepted AS MATERIALIZED (
+        SELECT b.id,b.work,r.received,b.manifest
+        FROM selected w JOIN webos_inventory.farm_batch b ON (b.manager,b.stockroom,b.work)=(who,item_id,w.facts->>'id')
+        JOIN webos_inventory.farm_receipt r ON r.batch=b.id
+    ), totals AS (
+        SELECT a||jsonb_build_object('received',coalesce((
+            SELECT sum((entry->>'saleable')::numeric) FROM accepted s
+            CROSS JOIN LATERAL jsonb_array_elements(s.manifest->'amounts') entry
+            WHERE (entry->>'product',entry->>'unit')=(a->>'product',a->>'unit') AND (entry->>'saleable')::numeric>0
+        ),0)) AS value
+        FROM jsonb_array_elements(webos_inventory.farm_amounts(
+            (SELECT coalesce(jsonb_agg(l),'[]') FROM all_lines))) a
+    ), inputs AS (
+        SELECT max(l->>'name') AS name,l->>'productId' AS product,l->>'unit' AS unit,
+            l->>'estateMovement' AS movement,sum(-(l->>'delta')::numeric) AS used
+        FROM all_lines WHERE l->>'estateMovement' IN ('feed','supplies')
+        GROUP BY l->>'productId',l->>'unit',l->>'estateMovement'
+    )
+    SELECT jsonb_build_object('parcel',anchor->'parcel','target',anchor->'target','kind',anchor->'targetKind',
+        'from',first_day,'through',last_day,'sourceRevision',expected,
+        'laborMinutes',(SELECT coalesce(sum((w.facts#>>'{work,minutes}')::numeric),0) FROM selected w),
+        'outputs',(SELECT coalesce(jsonb_agg(t.value ORDER BY t.value->>'product',t.value->>'unit'),'[]') FROM totals t),
+        'inputs',(SELECT coalesce(jsonb_agg(to_jsonb(i) ORDER BY i.product,i.unit,i.movement),'[]') FROM inputs i),
+        'work',(SELECT coalesce(jsonb_agg(w.facts||jsonb_build_object('lines',w.lines,'batch',b.id,
+            'receipt',f.item::text||'.'||f.ordinal) ORDER BY w.facts#>>'{work,day}',w.facts->>'id'),'[]')
+            FROM selected w LEFT JOIN webos_inventory.farm_batch b
+              ON (b.manager,b.stockroom,b.work)=(who,item_id,w.facts->>'id') AND b.canceled_at IS NULL
+            LEFT JOIN accepted a ON a.id=b.id LEFT JOIN webos_exchange.file_revision f ON f.revision=a.received),
+        'equipment',(SELECT coalesce(jsonb_agg(p.facts||jsonb_build_object('lines',p.lines)
+            ORDER BY p.facts#>>'{work,day}',p.facts->>'id'),'[]')
+            FROM parcel p WHERE p.facts#>>'{work,targetKind}'='asset'))
+    INTO report;
+    RETURN report;
+END $$;
+
+REVOKE ALL ON FUNCTION webos_inventory.farm_keeper(uuid,text),webos_inventory.farm_work(uuid,text,jsonb),
+    webos_inventory.farm_amounts(jsonb),webos_inventory.farm_access(uuid,text),
+    webos_inventory.farm_transfer(jsonb,text,text,numeric,bigint),
+    webos_inventory.farm_list(),webos_inventory.farm_batch_details(uuid),webos_inventory.farm_options(uuid,uuid,text),
+    webos_inventory.farm_offer(uuid,uuid,uuid,text,text,text,text),webos_inventory.farm_receive(uuid,text),
+    webos_inventory.farm_cancel(uuid),webos_inventory.farm_season(uuid,uuid,text,text,date,date) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_inventory.farm_list(),webos_inventory.farm_batch_details(uuid),
+    webos_inventory.farm_options(uuid,uuid,text),webos_inventory.farm_offer(uuid,uuid,uuid,text,text,text,text),
+    webos_inventory.farm_receive(uuid,text),webos_inventory.farm_cancel(uuid),
+    webos_inventory.farm_season(uuid,uuid,text,text,date,date) TO :"files_role";
+
+COMMIT;

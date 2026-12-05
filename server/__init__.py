@@ -1,5 +1,6 @@
 """Authorize Inventory through the existing signed WebOS Files principal."""
 import base64
+from datetime import date
 from decimal import Decimal
 import re
 from uuid import UUID
@@ -24,6 +25,17 @@ REPLENISH_FIELDS = {
     'replenish-review': REPLENISH_CHOICE,
     'replenish-send': ('target',*REPLENISH_CHOICE,'supplierAccount','digest','quantity','unitPrice','note'),
     'replenish-confirm': ('purchase','target','digest'),
+}
+
+FARM_SOURCE = ('business','project','revision')
+FARM_FIELDS = {
+    'farm-list': (),
+    'farm-batch-details': ('batch',),
+    'farm-options': FARM_SOURCE,
+    'farm-offer': ('target',*FARM_SOURCE,'work','destination','keeper'),
+    'farm-receive': ('batch','digest'),
+    'farm-cancel': ('batch',),
+    'farm-season': (*FARM_SOURCE,'work','from','through'),
 }
 
 
@@ -112,13 +124,31 @@ def replenish_value(request, field):
     raise Denied('Review the branch replenishment form')
 
 
-def replenish_request(store, principal, request):
+def farm_value(request, field):
+    value = request[field]
+    if field == 'batch':
+        return UUID(identifier(value))
+    if field in ('target','business','project','revision','digest'):
+        return replenish_value(request,field)
+    if field == 'keeper' and isinstance(value,str) and value.startswith('user:'):
+        identifier(value[5:])
+        return value
+    if field in ('work','destination') and isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}',value):
+        return value
+    if field in ('from','through') and isinstance(value,str) and re.fullmatch(r'[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}',value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise Denied('Review the harvest handoff form')
+
+
+def workflow_request(store, principal, request, fields, value, writes):
     operation = request['operation']
-    fields = REPLENISH_FIELDS[operation]
     exact(request,('resource','operation',*fields))
-    args = tuple(replenish_value(request,field) for field in fields)
+    args = tuple(value(request,field) for field in fields)
     statement = 'SELECT webos_inventory.'+operation.replace('-','_')+'('+','.join('%s' for _ in fields)+')'
-    transaction = store.mutation if operation in ('replenish-send','replenish-confirm') else store.tree
+    transaction = store.mutation if operation in writes else store.tree
     with transaction(principal) as db:
         return db.execute(statement,args).fetchone()[0]
 
@@ -132,7 +162,11 @@ def dispatch(store, principal, request):
     if operation in PROJECT_FIELDS:
         return project_request(store,principal,request)
     if operation in REPLENISH_FIELDS:
-        return replenish_request(store,principal,request)
+        return workflow_request(store,principal,request,REPLENISH_FIELDS[operation],replenish_value,
+                                ('replenish-send','replenish-confirm'))
+    if operation in FARM_FIELDS:
+        return workflow_request(store,principal,request,FARM_FIELDS[operation],farm_value,
+                                ('farm-offer','farm-receive','farm-cancel'))
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:
         result = dispatch_project(store,principal,request,app='inventory',catalog_projects=True)
         if operation == 'team-app-submit':

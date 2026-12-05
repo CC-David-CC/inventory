@@ -13,6 +13,7 @@ export default defineConfig({
       for (const name of ['manifest.json','favicon.ico','icon-192.png','icon-512.png','icon-maskable-512.png']) add(name);
       add('stock-posting.mjs');
       add('replenishment.mjs');
+      add('farm-harvests.mjs');
       for (const folder of ['legal']) for (const name of readdirSync(join('public',folder))) add(folder+'/'+name);
     },
   }],
