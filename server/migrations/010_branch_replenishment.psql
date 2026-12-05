@@ -95,7 +95,7 @@ CREATE FUNCTION webos_inventory.replenish_math(team uuid,stock_item uuid,who tex
     supplier_id text,window_days integer,safety_days integer) RETURNS jsonb
 LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
 DECLARE data jsonb:=doc#>'{backup,data}'; product jsonb; location_row jsonb; store_supplier jsonb; source jsonb;
-    zone_name text; today date; lookback date; first_day date; span int; lead int; eta date; sold numeric; per_day numeric;
+    zone_name text; today date; lookback date; first_day date; span int; lead int; delivery_day date; sold numeric; per_day numeric;
     hand numeric; low numeric; step numeric; pack numeric; price numeric; needed numeric; target numeric;
     current_unit text; orders jsonb; cover numeric; later numeric; outstanding numeric; pending numeric;
     sales jsonb; rows jsonb; result jsonb;
@@ -124,7 +124,7 @@ BEGIN
     JOIN webos_teams.project p ON (p.business,p.project)=(route.business,route.destination)
     WHERE (route.business,route.location,p.owner_subject,p.item)=(team,loc_id,who,stock_item);
     today:=(statement_timestamp() AT TIME ZONE zone_name)::date;
-    eta:=today+lead;
+    delivery_day:=today+lead;
     lookback:=today-(window_days-1);
     WITH matched AS MATERIALIZED (
         SELECT r.route,m.sku
@@ -150,8 +150,8 @@ BEGIN
     span:=CASE WHEN first_day IS NULL OR first_day>today THEN 0 ELSE today-greatest(first_day,lookback)+1 END;
     sold:=greatest(sold,0);
     per_day:=CASE WHEN span>=7 THEN sold/span ELSE NULL END;
-    SELECT coalesce(jsonb_agg(o.details ORDER BY o.eta NULLS LAST,o.id),'[]'),coalesce(sum(o.qty) FILTER(WHERE o.eta<=eta),0),
-        coalesce(sum(o.qty) FILTER(WHERE o.eta IS NULL OR o.eta>eta),0),coalesce(sum(o.qty),0)
+    SELECT coalesce(jsonb_agg(o.details ORDER BY o.eta NULLS LAST,o.id),'[]'),coalesce(sum(o.qty) FILTER(WHERE o.eta<=delivery_day),0),
+        coalesce(sum(o.qty) FILTER(WHERE o.eta IS NULL OR o.eta>delivery_day),0),coalesce(sum(o.qty),0)
     INTO rows,cover,later,outstanding
     FROM (
         SELECT po->>'id' AS id,open_order.eta,open_order.qty,
@@ -183,7 +183,7 @@ BEGIN
         'pack',trim_scale(pack)::text,'asOf',today,'window',window_days,'days',span,'leadDays',lead,'safetyDays',safety_days,
         'sold',trim_scale(sold)::text,'rate',CASE WHEN per_day IS NOT NULL THEN trim_scale(round(per_day,6))::text END,
         'target',trim_scale(round(target,6))::text,'onHand',trim_scale(hand)::text,'dueBy',trim_scale(cover)::text,
-        'dueLater',trim_scale(later)::text,'outstanding',trim_scale(outstanding)::text,'promised',eta,
+        'dueLater',trim_scale(later)::text,'outstanding',trim_scale(outstanding)::text,'promised',delivery_day,
         'suggested',trim_scale(needed)::text,'sales',sales,'orders',rows);
     RETURN result||jsonb_build_object('digest',encode(sha256(convert_to(result::text,'UTF8')),'hex'));
 END $$;
