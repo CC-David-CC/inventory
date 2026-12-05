@@ -1,0 +1,505 @@
+BEGIN;
+
+CREATE TABLE webos_inventory.wholesale_order (
+    id uuid PRIMARY KEY, business uuid NOT NULL REFERENCES webos_business.workspace,
+    seller text NOT NULL REFERENCES webos_identity.subject,
+    buyer text NOT NULL REFERENCES webos_identity.subject,
+    warehouse text NOT NULL REFERENCES webos_identity.subject,
+    billing text NOT NULL REFERENCES webos_identity.subject,
+    stockroom uuid NOT NULL, crm_item uuid NOT NULL, crm_origin bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    pipeline text NOT NULL, deal text NOT NULL, title text NOT NULL, client text NOT NULL,
+    destination text NOT NULL, currency text NOT NULL,
+    offered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    accepted_at timestamptz, released_at timestamptz,
+    CHECK(buyer NOT IN (seller,warehouse,billing))
+);
+CREATE UNIQUE INDEX wholesale_live_deal ON webos_inventory.wholesale_order(business,crm_item,pipeline,deal)
+    WHERE released_at IS NULL;
+CREATE INDEX wholesale_active_stockroom ON webos_inventory.wholesale_order(seller,stockroom)
+    WHERE accepted_at IS NOT NULL AND released_at IS NULL;
+CREATE TABLE webos_inventory.wholesale_line (
+    order_id uuid REFERENCES webos_inventory.wholesale_order, position integer CHECK(position BETWEEN 1 AND 100),
+    product text NOT NULL, sku text NOT NULL, name text NOT NULL,
+    unit text NOT NULL, bin text NOT NULL, bin_name text NOT NULL,
+    quantity bigint NOT NULL CHECK(quantity>0), rate bigint NOT NULL CHECK(rate>0),
+    PRIMARY KEY(order_id,position), UNIQUE(order_id,product,bin)
+);
+CREATE TABLE webos_inventory.wholesale_shipment (
+    id uuid PRIMARY KEY, order_id uuid NOT NULL REFERENCES webos_inventory.wholesale_order,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    stock_revision bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    fleet_revision bigint REFERENCES webos_exchange.file_revision,
+    fleet_project uuid, depot text, stop text[],
+    received_at timestamptz,
+    UNIQUE(id,order_id), UNIQUE(fleet_project,depot,stop)
+);
+CREATE INDEX wholesale_shipment_order ON webos_inventory.wholesale_shipment(order_id);
+CREATE TABLE webos_inventory.wholesale_quantity (
+    shipment uuid, order_id uuid NOT NULL, position integer, quantity bigint NOT NULL CHECK(quantity>0),
+    PRIMARY KEY(shipment,position),
+    FOREIGN KEY(shipment,order_id) REFERENCES webos_inventory.wholesale_shipment(id,order_id),
+    FOREIGN KEY(order_id,position) REFERENCES webos_inventory.wholesale_line(order_id,position)
+);
+CREATE TABLE webos_inventory.wholesale_bill (
+    shipment uuid PRIMARY KEY REFERENCES webos_inventory.wholesale_shipment,
+    owner_id text NOT NULL REFERENCES webos_identity.subject,
+    book uuid NOT NULL, invoice text NOT NULL, origin bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    number text NOT NULL, total bigint NOT NULL CHECK(total>0),
+    UNIQUE(owner_id,book,invoice)
+);
+ALTER TABLE webos_inventory.wholesale_order ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.wholesale_line ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.wholesale_shipment ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.wholesale_quantity ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.wholesale_bill ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_inventory.wholesale_customer(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_business.affiliation a JOIN webos_identity.account u ON u.subject=a.person AND NOT u.disabled
+        WHERE (a.business,a.person,a.relationship)=(team,who,'customer') AND a.until_at IS NULL)
+$$;
+
+CREATE FUNCTION webos_inventory.wholesale_roles(o webos_inventory.wholesale_order,who text) RETURNS text[]
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT array_remove(ARRAY[
+      CASE WHEN o.buyer=who AND webos_inventory.wholesale_customer(o.business,who) THEN 'buyer' END,
+      CASE WHEN o.seller=who AND webos_inventory.replenish_buyer(o.business,who) THEN 'seller' END,
+      CASE WHEN o.warehouse=who AND (webos_business.owns(o.business,who)
+        OR webos_business.allowed(o.business,o.business,who,'work')) THEN 'warehouse' END,
+      CASE WHEN o.billing=who AND (webos_business.owns(o.business,who)
+        OR webos_business.allowed(o.business,o.business,who,'bookkeep')) THEN 'billing' END
+    ],NULL)
+$$;
+
+CREATE FUNCTION webos_inventory.wholesale_access(wanted uuid,who text,must text DEFAULT NULL)
+RETURNS webos_inventory.wholesale_order LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE o webos_inventory.wholesale_order; actual text[];
+BEGIN
+    SELECT * INTO o FROM webos_inventory.wholesale_order WHERE id=wanted;
+    actual:=webos_inventory.wholesale_roles(o,who);
+    IF o.id IS NULL OR cardinality(actual)=0 OR (must IS NOT NULL AND NOT must=ANY(actual)) THEN
+        RAISE EXCEPTION 'Wholesale order unavailable to this account' USING ERRCODE='42501';
+    END IF;
+    RETURN o;
+END $$;
+
+CREATE FUNCTION webos_inventory.wholesale_source(who text,team uuid,item_id uuid,expected text,format text)
+RETURNS webos_files.current_app_project LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE f webos_files.current_app_project;
+BEGIN
+    IF NOT webos_files.app_available_to(split_part(format,'/',1),who)
+        OR EXISTS(SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(who,item_id) AND p.business<>team)
+        OR EXISTS(SELECT FROM webos_teams.working_copy c WHERE (c.worker,c.item)=(who,item_id)) THEN
+        RAISE EXCEPTION 'Choose an accessible original project for this business' USING ERRCODE='42501';
+    END IF;
+    SELECT p.* INTO f FROM webos_files.current_app_project p WHERE (p.subject,p.id,p.codec)=(who,item_id,format);
+    IF f.id IS NULL OR (expected IS NOT NULL AND f.id::text||'.'||f.ordinal<>expected) THEN
+        RAISE EXCEPTION 'Reopen the latest original project' USING ERRCODE='WF409';
+    END IF;
+    RETURN f;
+END $$;
+
+CREATE FUNCTION webos_inventory.wholesale_deals(f webos_files.current_app_project)
+RETURNS TABLE(pipeline text,id text,title text,client text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    WITH crm AS (SELECT webos_crm.read_native(f.subject,f.id,f.ordinal) AS doc), books AS (
+        SELECT coalesce(nullif(doc#>>'{pipeline,id}',''),'@primary') AS id,doc->'backup' AS data FROM crm
+        UNION ALL SELECT x#>>'{pipeline,id}',x#>'{document,backup}'
+        FROM crm CROSS JOIN LATERAL jsonb_array_elements(coalesce(doc->'pipelines','[]')) x
+    )
+    SELECT b.id,d->>'id',d->>'name',c->>'name'
+    FROM books b CROSS JOIN LATERAL jsonb_array_elements(b.data->'deals') d
+    JOIN LATERAL jsonb_array_elements(b.data->'companies') c ON c->>'id'=d->>'companyId'
+    JOIN LATERAL jsonb_array_elements(b.data->'contacts') p ON p->>'id'=d->>'contactId'
+    WHERE d->>'stage'='won' AND nullif(btrim(d->>'name'),'') IS NOT NULL AND nullif(btrim(c->>'name'),'') IS NOT NULL
+$$;
+
+CREATE FUNCTION webos_inventory.wholesale_options(team uuid,crm_id uuid,crm_expected text,stock_id uuid,stock_expected text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); f webos_files.current_app_project; doc jsonb;
+BEGIN
+    IF NOT webos_inventory.replenish_buyer(team,who) THEN
+        RAISE EXCEPTION 'The seller must manage this business' USING ERRCODE='42501';
+    END IF;
+    f:=webos_inventory.wholesale_source(who,team,stock_id,stock_expected,'inventory/1-json-1');
+    doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+    f:=webos_inventory.wholesale_source(who,team,crm_id,crm_expected,'crm/1-json-1');
+    RETURN jsonb_build_object(
+      'deals',(SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY d.title),'[]') FROM webos_inventory.wholesale_deals(f) d),
+      'currency',doc#>>'{backup,data,settings,currency}',
+      'products',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',p->>'id','name',p->>'name','sku',p->>'sku',
+        'unit',p->>'unit','rate',p->'price') ORDER BY p->>'name'),'[]')
+        FROM jsonb_array_elements(doc#>'{backup,data,products}') p
+        WHERE p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell'),
+      'bins',doc#>'{backup,data,locations}',
+      'buyers',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+        FROM webos_identity.account a WHERE NOT a.disabled AND webos_inventory.wholesale_customer(team,a.subject)),
+      'warehouse',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+        FROM webos_identity.account a
+        WHERE NOT a.disabled AND (webos_business.owns(team,a.subject) OR webos_business.allowed(team,team,a.subject,'work'))
+          AND webos_files.app_available_to('fleet',a.subject)),
+      'billing',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username),'[]')
+        FROM webos_identity.account a
+        WHERE NOT a.disabled AND (webos_business.owns(team,a.subject) OR webos_business.allowed(team,team,a.subject,'bookkeep'))
+          AND webos_files.app_available_to('invoicing',a.subject)));
+END $$;
+
+CREATE VIEW webos_inventory.wholesale_balance AS
+SELECT l.*,o.seller,o.stockroom,o.accepted_at,o.released_at,
+       l.quantity-coalesce(s.sent,0) AS unshipped,l.quantity-coalesce(s.received,0) AS unfilled,
+       coalesce(s.sent,0)-coalesce(s.received,0) AS in_transit
+FROM webos_inventory.wholesale_line l JOIN webos_inventory.wholesale_order o ON o.id=l.order_id
+LEFT JOIN LATERAL (
+    SELECT sum(q.quantity) AS sent,sum(q.quantity) FILTER(WHERE s.received_at IS NOT NULL) AS received
+    FROM webos_inventory.wholesale_quantity q JOIN webos_inventory.wholesale_shipment s ON s.id=q.shipment
+    WHERE (q.order_id,q.position)=(l.order_id,l.position)
+) s ON true;
+
+CREATE FUNCTION webos_inventory.wholesale_check_stock(who text,item_id uuid,doc jsonb) RETURNS void
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM (
+        SELECT product,bin,sku,unit,sum(unshipped) AS held
+        FROM webos_inventory.wholesale_balance
+        WHERE (seller,stockroom)=(who,item_id) AND accepted_at IS NOT NULL AND released_at IS NULL AND unshipped>0
+        GROUP BY product,bin,sku,unit
+    ) h LEFT JOIN LATERAL (
+        SELECT sum(s.quantity) AS on_hand FROM jsonb_array_elements(doc#>'{backup,data,products}') p
+        CROSS JOIN LATERAL webos_inventory.stock_values(p) s
+        WHERE (p->>'id',p->>'sku',p->>'unit',s.location)=(h.product,h.sku,h.unit,h.bin)
+          AND p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell'
+    ) stock ON true WHERE coalesce(stock.on_hand,0)<h.held) THEN
+        RAISE EXCEPTION 'Available stock must cover confirmed wholesale reservations' USING ERRCODE='WF409';
+    END IF;
+END $$;
+
+CREATE FUNCTION webos_inventory.wholesale_protect_stock() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+BEGIN
+    IF EXISTS(SELECT FROM webos_inventory.wholesale_order o WHERE (o.seller,o.stockroom)=(NEW.subject,NEW.id)
+        AND o.accepted_at IS NOT NULL AND o.released_at IS NULL) THEN
+        PERFORM webos_inventory.wholesale_check_stock(NEW.subject,NEW.id,webos_inventory.read_native(NEW.subject,NEW.id,NEW.ordinal));
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER wholesale_protect_stock AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='inventory/1-json-1') EXECUTE FUNCTION webos_inventory.wholesale_protect_stock();
+
+CREATE FUNCTION webos_inventory.wholesale_reference(shipment uuid) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$ SELECT 'Wholesale shipment '||shipment $$;
+
+CREATE FUNCTION webos_inventory.wholesale_receivable(b webos_inventory.wholesale_bill,o webos_inventory.wholesale_order)
+RETURNS jsonb LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('number',b.number,'linkedRevision',origin.token,'revision',p.id::text||'.'||p.ordinal,
+        'total',b.total/100.0,'paid',paid.amount/100.0,'due',(b.total-paid.amount)/100.0,'payments',paid.rows)
+    FROM webos_exchange.revision_info origin
+    CROSS JOIN LATERAL (SELECT r.subject,r.id,r.ordinal FROM webos_files.revision r
+      WHERE (r.subject,r.id,r.codec)=(b.owner_id,b.book,'invoicing/1-json-1')
+      ORDER BY r.ordinal DESC LIMIT 1) p
+    CROSS JOIN LATERAL webos_invoice.documents(webos_invoice.read_native(p.subject,p.id,p.ordinal)) d
+    CROSS JOIN LATERAL (
+      SELECT coalesce(sum(webos_invoice.minor_units(t->'amount',o.currency)),0) AS amount,
+        coalesce(jsonb_agg(jsonb_build_object('number',t->>'number','date',t->>'date','amount',t->'amount',
+          'method',t->>'method') ORDER BY t->>'date',t->>'number'),'[]') AS rows
+      FROM jsonb_array_elements(d.body->'payments') t WHERE t->>'deletedAt' IS NULL
+    ) paid
+    WHERE origin.revision=b.origin AND d.body->>'id'=b.invoice
+$$;
+
+CREATE FUNCTION webos_inventory.wholesale_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); o webos_inventory.wholesale_order; shipments jsonb;
+BEGIN
+    o:=webos_inventory.wholesale_access(wanted,who);
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',s.id,'reference',webos_inventory.wholesale_reference(s.id),
+      'lines',(SELECT jsonb_agg(jsonb_build_object('position',q.position,'quantity',q.quantity/1000.0) ORDER BY q.position)
+        FROM webos_inventory.wholesale_quantity q WHERE q.shipment=s.id),
+      'stockRevision',stock.token,'fleetRevision',fleet.token,'received',s.received_at,
+      'invoice',CASE WHEN b.shipment IS NOT NULL THEN webos_inventory.wholesale_receivable(b,o) END)
+      ORDER BY s.recorded_at,s.id),'[]') INTO shipments
+    FROM webos_inventory.wholesale_shipment s LEFT JOIN webos_inventory.wholesale_bill b ON b.shipment=s.id
+    LEFT JOIN webos_exchange.revision_info stock ON stock.revision=s.stock_revision
+    LEFT JOIN webos_exchange.revision_info fleet ON fleet.revision=s.fleet_revision WHERE s.order_id=o.id;
+    RETURN jsonb_build_object('id',o.id,'roles',webos_inventory.wholesale_roles(o,who),'title',o.title,'client',o.client,
+       'destination',o.destination,'currency',o.currency,'accepted',o.accepted_at,'released',o.released_at,
+       'stockroom',o.stockroom,'crmRevision',(SELECT token FROM webos_exchange.revision_info WHERE revision=o.crm_origin),
+       'lines',(SELECT jsonb_agg(jsonb_build_object('position',l.position,'name',l.name,'sku',l.sku,'unit',l.unit,
+             'bin',l.bin_name,'quantity',l.quantity/1000.0,'rate',l.rate/100.0,'unfilled',l.unfilled/1000.0,
+             'inTransit',l.in_transit/1000.0,'reserved',CASE WHEN o.accepted_at IS NOT NULL AND o.released_at IS NULL
+               THEN l.unshipped/1000.0 ELSE 0 END) ORDER BY l.position)
+           FROM webos_inventory.wholesale_balance l WHERE l.order_id=o.id),
+       'shipments',shipments,'due',(SELECT coalesce(sum((s#>>'{invoice,due}')::numeric),0) FROM jsonb_array_elements(shipments) s));
+END $$;
+
+CREATE FUNCTION webos_inventory.wholesale_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read');
+BEGIN
+    RETURN jsonb_build_object('orders',(SELECT coalesce(jsonb_agg(to_jsonb(o)),'[]') FROM (
+        SELECT id,title,client FROM webos_inventory.wholesale_order x
+        WHERE cardinality(webos_inventory.wholesale_roles(x,who))>0 ORDER BY offered_at DESC,id DESC LIMIT 200) o),
+      'businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name) ORDER BY b.name),'[]')
+        FROM webos_teams.business b WHERE webos_inventory.replenish_buyer(b.id,who)));
+END $$;
+
+CREATE FUNCTION webos_inventory.wholesale_offer(target uuid,team uuid,crm_id uuid,crm_expected text,pipeline_id text,
+    deal_id text,stock_id uuid,stock_expected text,buyer_id text,warehouse_id text,billing_id text,
+    destination_value text,lines jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); f webos_files.current_app_project;
+    d record; doc jsonb; entry record; product jsonb; bin jsonb; cur text; origin bigint; qty bigint; rate_value bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_inventory.replenish_buyer(team,who)
+        OR NOT webos_inventory.wholesale_customer(team,buyer_id)
+        OR NOT (webos_business.owns(team,warehouse_id) OR webos_business.allowed(team,team,warehouse_id,'work'))
+        OR NOT webos_files.app_available_to('fleet',warehouse_id)
+        OR NOT (webos_business.owns(team,billing_id) OR webos_business.allowed(team,team,billing_id,'bookkeep'))
+        OR NOT webos_files.app_available_to('invoicing',billing_id)
+        OR buyer_id IN (warehouse_id,billing_id,who) THEN
+        RAISE EXCEPTION 'Choose the named buyer, warehouse operator and billing clerk for this business' USING ERRCODE='42501';
+    END IF;
+    IF EXISTS(SELECT FROM webos_inventory.wholesale_order o WHERE o.id=target) THEN
+        IF NOT EXISTS(SELECT FROM webos_inventory.wholesale_order o
+            JOIN webos_exchange.revision_info r ON r.revision=o.crm_origin WHERE o.id=target
+            AND (o.business,o.seller,o.crm_item,r.token,o.pipeline,o.deal,o.stockroom,o.buyer,o.warehouse,o.billing,o.destination)
+             =(team,who,crm_id,crm_expected,pipeline_id,deal_id,stock_id,buyer_id,warehouse_id,billing_id,destination_value)
+            AND (SELECT jsonb_agg(jsonb_build_object('product',l.product,'bin',l.bin,'quantity',l.quantity/1000.0,'rate',l.rate/100.0)
+              ORDER BY l.position) FROM webos_inventory.wholesale_line l WHERE l.order_id=o.id)=lines) THEN
+            RAISE EXCEPTION 'This request identity is already used' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_inventory.wholesale_details(target);
+    END IF;
+    f:=webos_inventory.wholesale_source(who,team,crm_id,crm_expected,'crm/1-json-1');
+    origin:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    SELECT * INTO d FROM webos_inventory.wholesale_deals(f) AS opportunity WHERE
+      (opportunity.pipeline,opportunity.id)=(pipeline_id,deal_id);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose a saved won opportunity with its client' USING ERRCODE='WF409'; END IF;
+    f:=webos_inventory.replenish_book(team,who,stock_id,stock_expected);
+    doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+    cur:=doc#>>'{backup,data,settings,currency}';
+    INSERT INTO webos_inventory.wholesale_order(id,business,seller,buyer,warehouse,billing,stockroom,crm_item,crm_origin,pipeline,deal,title,client,destination,currency)
+       VALUES(target,team,who,buyer_id,warehouse_id,billing_id,stock_id,crm_id,origin,pipeline_id,deal_id,d.title,d.client,destination_value,cur);
+    FOR entry IN SELECT value,n FROM jsonb_array_elements(lines) WITH ORDINALITY a(value,n) LOOP
+        SELECT p INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}') p
+            WHERE p->>'id'=entry.value->>'product' AND p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell';
+        SELECT b INTO bin FROM jsonb_array_elements(doc#>'{backup,data,locations}') b WHERE b->>'id'=entry.value->>'bin';
+        IF product IS NULL OR bin IS NULL OR coalesce(product->>'sku','')='' THEN
+            RAISE EXCEPTION 'Choose a stocked SKU and its source location' USING ERRCODE='22023';
+        END IF;
+        qty:=webos_inventory.units(entry.value->'quantity',product->>'unit'='each');
+        rate_value:=webos_invoice.minor_units(entry.value->'rate',cur);
+        INSERT INTO webos_inventory.wholesale_line VALUES(target,entry.n,product->>'id',product->>'sku',product->>'name',
+            product->>'unit',bin->>'id',bin->>'name',qty,rate_value);
+    END LOOP;
+    RETURN webos_inventory.wholesale_details(target);
+END $$;
+
+CREATE FUNCTION webos_inventory.wholesale_accept(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); o webos_inventory.wholesale_order; f webos_files.current_app_project;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    o:=webos_inventory.wholesale_access(wanted,who,'buyer');
+    IF o.accepted_at IS NOT NULL THEN RETURN webos_inventory.wholesale_details(wanted); END IF;
+    IF o.released_at IS NOT NULL THEN RAISE EXCEPTION 'The seller withdrew this order' USING ERRCODE='WF409'; END IF;
+    f:=webos_inventory.wholesale_source(o.seller,o.business,o.stockroom,NULL,'inventory/1-json-1');
+    UPDATE webos_inventory.wholesale_order SET accepted_at=clock_timestamp() WHERE id=o.id;
+    PERFORM webos_inventory.wholesale_check_stock(f.subject,f.id,webos_inventory.read_native(f.subject,f.id,f.ordinal));
+    RETURN webos_inventory.wholesale_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.wholesale_release(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); o webos_inventory.wholesale_order;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    o:=webos_inventory.wholesale_access(wanted,who,'seller');
+    IF EXISTS(SELECT FROM webos_inventory.wholesale_shipment WHERE order_id=o.id AND received_at IS NULL) THEN
+        RAISE EXCEPTION 'Receive shipments in transit before releasing the order' USING ERRCODE='WF409';
+    END IF;
+    UPDATE webos_inventory.wholesale_order SET released_at=clock_timestamp() WHERE id=o.id AND released_at IS NULL;
+    RETURN webos_inventory.wholesale_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.wholesale_dispatch(wanted uuid,target uuid,lines jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); o webos_inventory.wholesale_order; f webos_files.current_app_project;
+    doc jsonb; prior uuid; l webos_inventory.wholesale_balance; entry jsonb; qty bigint; product record;
+    stamp timestamptz:=clock_timestamp(); at_ms bigint; events jsonb:='[]'; posted bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    o:=webos_inventory.wholesale_access(wanted,who,'warehouse');
+    SELECT order_id INTO prior FROM webos_inventory.wholesale_shipment WHERE id=target;
+    IF FOUND THEN
+        IF prior<>wanted OR (SELECT jsonb_agg(jsonb_build_object('position',q.position,'quantity',q.quantity/1000.0)
+            ORDER BY q.position) FROM webos_inventory.wholesale_quantity q WHERE shipment=target) IS DISTINCT FROM lines THEN
+            RAISE EXCEPTION 'This shipment identity already records different quantities' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_inventory.wholesale_details(wanted);
+    END IF;
+    IF o.accepted_at IS NULL OR o.released_at IS NOT NULL THEN
+        RAISE EXCEPTION 'An active buyer acceptance is required before dispatch' USING ERRCODE='WF409'; END IF;
+    f:=webos_inventory.wholesale_source(o.seller,o.business,o.stockroom,NULL,'inventory/1-json-1');
+    doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+    at_ms:=floor(extract(epoch FROM stamp)*1000)::bigint;
+    INSERT INTO webos_inventory.wholesale_shipment(id,order_id,recorded_at) VALUES(target,o.id,stamp);
+    FOR entry IN SELECT value FROM jsonb_array_elements(lines) LOOP
+        SELECT * INTO l FROM webos_inventory.wholesale_balance t
+            WHERE (t.order_id,t.position)=(o.id,(entry->>'position')::integer);
+        IF NOT FOUND THEN RAISE EXCEPTION 'Choose a wholesale order line' USING ERRCODE='22023'; END IF;
+        qty:=webos_inventory.units(entry->'quantity',l.unit='each');
+        IF qty<=0 OR qty>l.unshipped THEN RAISE EXCEPTION 'Shipment exceeds the reserved quantity' USING ERRCODE='WF409'; END IF;
+        SELECT p.value,p.n INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY p(value,n)
+            WHERE (p.value->>'id',p.value->>'sku',p.value->>'unit')=(l.product,l.sku,l.unit)
+                AND p.value->'archived' IS DISTINCT FROM 'true' AND p.value->>'kit' IS DISTINCT FROM 'sell';
+        IF NOT FOUND THEN RAISE EXCEPTION 'The reserved SKU or unit changed' USING ERRCODE='WF409'; END IF;
+        product.value:=webos_inventory.apply_movement(product.value,l.bin,-qty/1000.0,at_ms);
+        doc:=jsonb_set(doc,ARRAY['backup','data','products',(product.n-1)::text],product.value);
+        events:=events||jsonb_build_array(jsonb_build_object('id','wholesale-'||target||'-'||l.position,'at',at_ms,
+          'kind','remove','productId',l.product,'name',l.name,'unit',l.unit,'delta',-qty/1000.0,'quantity',product.value->'quantity',
+          'reason','other','locationId',l.bin,'locationName',l.bin_name,'note',webos_inventory.wholesale_reference(target)));
+        INSERT INTO webos_inventory.wholesale_quantity VALUES(target,o.id,l.position,qty);
+    END LOOP;
+    doc:=jsonb_set(doc,'{backup,data,activity}',events||(doc#>'{backup,data,activity}'));
+    posted:=webos_inventory.production_stock_edition(f,doc,who,stamp);
+    UPDATE webos_inventory.wholesale_shipment SET stock_revision=posted WHERE id=target;
+    RETURN webos_inventory.wholesale_details(wanted);
+END $$;
+
+CREATE FUNCTION webos_inventory.wholesale_link_fleet(shipment_id uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); o webos_inventory.wholesale_order;
+    s webos_inventory.wholesale_shipment; f webos_files.current_app_project; saved record;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO s FROM webos_inventory.wholesale_shipment WHERE id=shipment_id;
+    o:=webos_inventory.wholesale_access(s.order_id,who,'warehouse');
+    IF s.fleet_revision IS NOT NULL THEN
+        IF s.fleet_project<>project_id OR (SELECT token FROM webos_exchange.revision_info WHERE revision=s.fleet_revision)<>expected THEN
+            RAISE EXCEPTION 'This shipment already has its signed Fleet stop' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.wholesale_details(o.id);
+    END IF;
+    f:=webos_inventory.wholesale_source(who,o.business,project_id,expected,'fleet/1-json-1');
+    BEGIN
+        SELECT d.depot,d.identity INTO STRICT saved FROM webos_fleet.fact_delivery_stop d
+        JOIN webos_fleet.fact_delivery_event e ON (e.home,e.item,e.depot,e.identity[1:4])=(d.home,d.item,d.depot,d.identity)
+        JOIN webos_files.revision r ON (r.subject,r.id,r.ordinal)=(e.home,e.item,e.since) AND r.actor=who
+        WHERE (d.home,d.item,d.attributes->>'orderRef',d.attributes->>'destination')
+          =(who,f.id,webos_inventory.wholesale_reference(s.id),o.destination)
+          AND d.since<=f.ordinal AND (d.until IS NULL OR f.ordinal<d.until)
+          AND e.since<=f.ordinal AND (e.until IS NULL OR f.ordinal<e.until)
+          AND e.attributes->>'kind'='delivered' AND r.accepted_at>=s.recorded_at;
+    EXCEPTION WHEN no_data_found OR too_many_rows THEN
+        RAISE EXCEPTION 'Save exactly one signed Fleet delivery for this shipment and destination' USING ERRCODE='WF409';
+    END;
+    UPDATE webos_inventory.wholesale_shipment SET fleet_project=f.id,depot=saved.depot,stop=saved.identity,
+        fleet_revision=webos_exchange.reference(f.subject,f.id,f.ordinal) WHERE id=s.id;
+    RETURN webos_inventory.wholesale_details(o.id);
+END $$;
+
+CREATE FUNCTION webos_inventory.wholesale_receive(shipment_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); o webos_inventory.wholesale_order;
+    s webos_inventory.wholesale_shipment;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO s FROM webos_inventory.wholesale_shipment WHERE id=shipment_id;
+    o:=webos_inventory.wholesale_access(s.order_id,who,'buyer');
+    IF s.fleet_revision IS NULL THEN RAISE EXCEPTION 'Wait for the signed Fleet delivery' USING ERRCODE='WF409'; END IF;
+    UPDATE webos_inventory.wholesale_shipment SET received_at=clock_timestamp() WHERE id=s.id AND received_at IS NULL;
+    RETURN webos_inventory.wholesale_details(o.id);
+END $$;
+
+CREATE FUNCTION webos_inventory.wholesale_billed_doc(doc jsonb,shipment_id uuid,o webos_inventory.wholesale_order) RETURNS jsonb
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE signed jsonb; lines jsonb; actual jsonb; found_client jsonb; wanted_total numeric; invoice_total bigint;
+BEGIN
+    BEGIN
+        SELECT d.body INTO STRICT signed FROM webos_invoice.documents(doc) d
+        WHERE d.body->>'reference'=webos_inventory.wholesale_reference(shipment_id)
+          AND (d.body->>'kind',d.body->>'status',d.body->>'currency')=('invoice','sent',o.currency)
+          AND d.body->>'deletedAt' IS NULL;
+    EXCEPTION WHEN no_data_found OR too_many_rows THEN
+        RAISE EXCEPTION 'Save exactly one issued invoice for this shipment reference' USING ERRCODE='WF409';
+    END;
+    SELECT c INTO found_client FROM jsonb_array_elements(doc#>'{backup,clients}') c WHERE c->>'id'=signed->>'clientId';
+    SELECT jsonb_agg(jsonb_build_array(l.name,l.unit,q.quantity/1000.0,l.rate/100.0)
+           ORDER BY l.name,l.unit,q.quantity,l.rate),sum(round(q.quantity::numeric*l.rate/1000))
+        INTO lines,wanted_total FROM webos_inventory.wholesale_quantity q
+        JOIN webos_inventory.wholesale_line l USING(order_id,position) WHERE q.shipment=shipment_id;
+    SELECT jsonb_agg(jsonb_build_array(x->>'name',x->>'unit',(x->>'qty')::numeric,(x->>'rate')::numeric)
+         ORDER BY x->>'name',x->>'unit',(x->>'qty')::numeric,(x->>'rate')::numeric)
+        INTO actual FROM jsonb_array_elements(signed->'items') x;
+    SELECT total INTO invoice_total FROM webos_invoice.amounts(signed);
+    IF found_client->>'name' IS DISTINCT FROM o.client OR actual IS DISTINCT FROM lines
+       OR invoice_total IS DISTINCT FROM wanted_total OR wanted_total<=0
+       OR (SELECT coalesce(sum(webos_invoice.minor_units(t->'amount',o.currency)),0)
+             FROM jsonb_array_elements(signed->'payments') t WHERE t->>'deletedAt' IS NULL)>wanted_total THEN
+        RAISE EXCEPTION 'The invoice must match the accepted client, quantities, units and agreed prices' USING ERRCODE='WF409';
+    END IF;
+    RETURN jsonb_build_object('invoice',signed,'minor',wanted_total);
+END $$;
+
+CREATE FUNCTION webos_inventory.wholesale_bill_shipment(shipment_id uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); o webos_inventory.wholesale_order;
+    s webos_inventory.wholesale_shipment; b webos_inventory.wholesale_bill;
+    f webos_files.current_app_project; fact jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO s FROM webos_inventory.wholesale_shipment WHERE id=shipment_id;
+    o:=webos_inventory.wholesale_access(s.order_id,who,'billing');
+    IF s.received_at IS NULL THEN RAISE EXCEPTION 'The buyer must accept this delivery before billing' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO b FROM webos_inventory.wholesale_bill WHERE shipment=s.id;
+    IF FOUND THEN
+        IF b.book<>project_id OR (SELECT token FROM webos_exchange.revision_info WHERE revision=b.origin)<>expected THEN
+            RAISE EXCEPTION 'The issued invoice is already linked' USING ERRCODE='WF409'; END IF;
+        RETURN webos_inventory.wholesale_details(o.id);
+    END IF;
+    f:=webos_inventory.wholesale_source(who,o.business,project_id,expected,'invoicing/1-json-1');
+    fact:=webos_inventory.wholesale_billed_doc(webos_invoice.read_native(f.subject,f.id,f.ordinal),s.id,o);
+    INSERT INTO webos_inventory.wholesale_bill VALUES(s.id,who,f.id,fact#>>'{invoice,id}',
+        webos_exchange.reference(f.subject,f.id,f.ordinal),fact#>>'{invoice,number}',(fact->>'minor')::bigint);
+    RETURN webos_inventory.wholesale_details(o.id);
+END $$;
+
+CREATE FUNCTION webos_inventory.wholesale_protect_invoice() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE b webos_inventory.wholesale_bill; o webos_inventory.wholesale_order; doc jsonb; fact jsonb; previous jsonb;
+BEGIN
+    FOR b IN SELECT * FROM webos_inventory.wholesale_bill i WHERE (i.owner_id,i.book)=(NEW.subject,NEW.id) LOOP
+        IF doc IS NULL THEN doc:=webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal); END IF;
+        SELECT w.* INTO STRICT o FROM webos_inventory.wholesale_shipment s
+            JOIN webos_inventory.wholesale_order w ON w.id=s.order_id WHERE s.id=b.shipment;
+        fact:=webos_inventory.wholesale_billed_doc(doc,b.shipment,o);
+        SELECT d.body INTO STRICT previous FROM webos_invoice.documents(webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal-1)) d
+            WHERE d.body->>'id'=b.invoice;
+        IF (fact#>>'{invoice,id}',fact#>>'{invoice,number}',(fact->>'minor')::bigint) IS DISTINCT FROM (b.invoice,b.number,b.total)
+            OR NOT coalesce(fact#>'{invoice,payments}','[]') @> coalesce(previous->'payments','[]') THEN
+            RAISE EXCEPTION 'Keep the linked wholesale invoice and its recorded installments' USING ERRCODE='WF409';
+        END IF;
+    END LOOP;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER wholesale_protect_invoice AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='invoicing/1-json-1') EXECUTE FUNCTION webos_inventory.wholesale_protect_invoice();
+
+REVOKE ALL ON webos_inventory.wholesale_order,webos_inventory.wholesale_line,webos_inventory.wholesale_shipment,
+    webos_inventory.wholesale_quantity,webos_inventory.wholesale_bill,webos_inventory.wholesale_balance FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_inventory.wholesale_customer(uuid,text),webos_inventory.wholesale_roles(webos_inventory.wholesale_order,text),
+    webos_inventory.wholesale_access(uuid,text,text),webos_inventory.wholesale_source(text,uuid,uuid,text,text),
+    webos_inventory.wholesale_deals(webos_files.current_app_project),webos_inventory.wholesale_options(uuid,uuid,text,uuid,text),
+    webos_inventory.wholesale_check_stock(text,uuid,jsonb),webos_inventory.wholesale_protect_stock(),
+    webos_inventory.wholesale_reference(uuid),webos_inventory.wholesale_receivable(webos_inventory.wholesale_bill,webos_inventory.wholesale_order),
+    webos_inventory.wholesale_details(uuid),webos_inventory.wholesale_list(),
+    webos_inventory.wholesale_offer(uuid,uuid,uuid,text,text,text,uuid,text,text,text,text,text,jsonb),
+    webos_inventory.wholesale_accept(uuid),webos_inventory.wholesale_release(uuid),webos_inventory.wholesale_dispatch(uuid,uuid,jsonb),
+    webos_inventory.wholesale_link_fleet(uuid,uuid,text),webos_inventory.wholesale_receive(uuid),webos_inventory.wholesale_billed_doc(jsonb,uuid,webos_inventory.wholesale_order),
+    webos_inventory.wholesale_bill_shipment(uuid,uuid,text),webos_inventory.wholesale_protect_invoice() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_inventory.wholesale_options(uuid,uuid,text,uuid,text),webos_inventory.wholesale_details(uuid),
+    webos_inventory.wholesale_list(),webos_inventory.wholesale_offer(uuid,uuid,uuid,text,text,text,uuid,text,text,text,text,text,jsonb),
+    webos_inventory.wholesale_accept(uuid),webos_inventory.wholesale_release(uuid),webos_inventory.wholesale_dispatch(uuid,uuid,jsonb),
+    webos_inventory.wholesale_link_fleet(uuid,uuid,text),webos_inventory.wholesale_receive(uuid),
+    webos_inventory.wholesale_bill_shipment(uuid,uuid,text) TO :"files_role";
+COMMIT;

@@ -67,6 +67,21 @@ RECALL_FIELDS = {
     'recall-replace': ('case','source'),
 }
 
+WHOLESALE_SOURCES = ('business','crm','crmRevision','stockroom','stockRevision')
+WHOLESALE_FIELDS = {
+    'wholesale-list': (),
+    'wholesale-details': ('order',),
+    'wholesale-options': WHOLESALE_SOURCES,
+    'wholesale-offer': ('target','business','crm','crmRevision','pipeline','deal','stockroom','stockRevision',
+                        'buyer','warehouse','billing','destination','lines'),
+    'wholesale-accept': ('order',),
+    'wholesale-release': ('order',),
+    'wholesale-dispatch': ('order','target','lines'),
+    'wholesale-link-fleet': ('shipment','project','revision'),
+    'wholesale-receive': ('shipment',),
+    'wholesale-bill-shipment': ('shipment','project','revision'),
+}
+
 
 def identifier(value):
     try:
@@ -231,6 +246,54 @@ def recall_value(request, field):
     raise Denied('Review the recall form')
 
 
+def wholesale_lines(operation, value):
+    if not isinstance(value,list) or not 1 <= len(value) <= 100:
+        raise Denied('Choose at least one order line')
+    dispatch = operation == 'wholesale-dispatch'
+    required = {'position','quantity'} if dispatch else {'product','bin','quantity','rate'}
+    lines = []
+    for line in value:
+        if not isinstance(line,dict) or set(line) != required:
+            raise Denied('Review the order lines')
+        quantity = production_quantity(line['quantity'],.001)
+        if dispatch:
+            position = line['position']
+            if type(position) is not int or not 1 <= position <= 100:
+                raise Denied('Choose an order line')
+            lines.append({'position':position,'quantity':quantity})
+        else:
+            product, location = line['product'],line['bin']
+            if any(not isinstance(key,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',key)
+                   for key in (product,location)):
+                raise Denied('Choose a saved SKU and source location')
+            rate = production_quantity(line['rate'],.01)
+            if Decimal(str(rate)) != Decimal(str(rate)).quantize(Decimal('.01')):
+                raise Denied('Use two decimal places for the unit price')
+            lines.append({'product':product,'bin':location,'quantity':quantity,'rate':rate})
+    if dispatch:
+        lines.sort(key=lambda row: row['position'])
+    return Jsonb(lines)
+
+
+def wholesale_value(request, field):
+    value = request[field]
+    if field in ('business','crm','stockroom','project','order','target','shipment'):
+        return UUID(identifier(value))
+    if field in ('crmRevision','stockRevision','revision'):
+        source = {'crmRevision':'crm','stockRevision':'stockroom','revision':'project'}[field]
+        project_revision(identifier(request[source]),value)
+        return value
+    if field in ('buyer','warehouse','billing') and isinstance(value,str) and value.startswith('user:'):
+        identifier(value[5:])
+        return value
+    if field in ('pipeline','deal','destination') and isinstance(value,str) and value==value.strip() and 1 <= len(value)<=160:
+        if not re.search(r'[\x00-\x1f\x7f]',value):
+            return value
+    if field == 'lines':
+        return wholesale_lines(request['operation'],value)
+    raise Denied('Review the wholesale order')
+
+
 def workflow_request(store, principal, request, fields, value, writes):
     operation = request['operation']
     exact(request,('resource','operation',*fields))
@@ -262,6 +325,9 @@ def dispatch(store, principal, request):
         return workflow_request(store,principal,request,RECALL_FIELDS[operation],recall_value,
                                 ('recall-enroll','recall-dispatch','recall-fail','recall-notice-send','recall-request',
                                  'recall-fleet-attach','recall-replace'))
+    if operation in WHOLESALE_FIELDS:
+        return workflow_request(store,principal,request,WHOLESALE_FIELDS[operation],wholesale_value,
+                                WHOLESALE_FIELDS.keys()-{'wholesale-list','wholesale-details','wholesale-options'})
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:
         result = dispatch_project(store,principal,request,app='inventory',catalog_projects=True)
         if operation == 'team-app-submit':
