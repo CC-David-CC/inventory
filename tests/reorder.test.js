@@ -284,6 +284,16 @@ describe('order sheets', () => {
     expect(orderRows({}).length).toBe(1);
   });
 
+  it('includes the confirmed supplier price and currency, with blank cells on unquoted lines', () => {
+    const offered = { ...order, currency: 'EUR', lines: [{ ...order.lines[0], price: 5 }, order.lines[1]] };
+    const [head, quoted, unquoted] = orderRows(offered);
+    expect(head.slice(5)).toEqual(['Unit price', 'Line total', 'Currency']);
+    expect(quoted.slice(5)).toEqual(['5.00', '60.00', 'EUR']);
+    expect(unquoted.slice(5)).toEqual(['', '', '']);
+    expect(orderToText(offered)).toContain('5.00 EUR per unit · 60.00 EUR total');
+    expect(orderToText(offered).split('2.5 kg  Beans').at(-1)).toBe('');
+  });
+
   it('prints the supplier’s own code where the line has one', () => {
     // Our SKU is a number they can't look up; theirs is the point.
     expect(orderToText(order)).toContain('12 units  Mouse (APX-1)');

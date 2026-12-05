@@ -248,6 +248,7 @@ export function reorderView() {
   function sheetFor(group, name) {
     return {
       supplierName: group.supplierId ? name : '',
+      currency: store.settings.currency,
       lines: group.lines
         .map((l) => ({
           name: l.product.name,
@@ -255,6 +256,7 @@ export function reorderView() {
           code: l.source?.code || codeFor(l.product, group.supplierId),
           unit: l.product.unit,
           qty: qtyFor(l),
+          price: l.source?.price,
         }))
         .filter((l) => l.qty > 0),
     };
@@ -286,11 +288,16 @@ export function reorderView() {
     }
     const supplier = group.supplierId ? store.supplierById(group.supplierId) : null;
     const date = new Date().toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
+    const quoted = sheet.lines.some(l => Number.isFinite(l.price));
+    const prices = l => Number.isFinite(l.price)
+      ? [formatMoney(l.price, sheet.currency), formatMoney(l.qty*l.price, sheet.currency)]
+      : ['', ''];
     printSheet(
       printTable(
         [{ label: 'Qty', num: true }, { label: 'Unit' }, { label: 'Product' },
-          { label: 'Their code' }, { label: 'Our SKU' }],
-        sheet.lines.map((l) => [formatQtyIn(l.qty, l.unit), unitLabel(l.unit, l.qty), l.name, l.code || '', l.sku || ''])
+          { label: 'Their code' }, { label: 'Our SKU' },
+          ...(quoted ? [{ label: 'Unit price', num: true }, { label: 'Line total', num: true }] : [])],
+        sheet.lines.map((l) => [formatQtyIn(l.qty, l.unit), unitLabel(l.unit, l.qty), l.name, l.code || '', l.sku || '', ...(quoted ? prices(l) : [])])
       ),
       {
         title: `Order${sheet.supplierName ? `: ${sheet.supplierName}` : ''}`,

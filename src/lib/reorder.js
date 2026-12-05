@@ -230,12 +230,15 @@ const pad = (s, n) => String(s).padStart(n);
 export function orderToText(order, { title = 'Order', date = null } = {}) {
   const lines = asList(order.lines);
   const width = Math.max(...lines.map((l) => formatQtyIn(l.qty, l.unit).length), 1);
+  const quoted = /^[A-Z]{3}$/.test(order.currency || '');
   const body = lines.map((l) => {
     const qty = `${pad(formatQtyIn(l.qty, l.unit), width)} ${unitLabel(l.unit, l.qty)}`;
     // Their code first: our SKU is a number they can't look up, which is
     // what made an order sheet worse than a phone call.
     const ref = l.code ? ` (${l.code})` : (l.sku ? ` (${l.sku})` : '');
-    return `${qty}  ${l.name}${ref}`;
+    const price = quoted && Number.isFinite(l.price)
+      ? ` · ${l.price.toFixed(2)} ${order.currency} per ${unitLabel(l.unit, 1)} · ${(l.qty*l.price).toFixed(2)} ${order.currency} total` : '';
+    return `${qty}  ${l.name}${ref}${price}`;
   });
   return [
     `${title}${order.supplierName ? `: ${order.supplierName}` : ''}`,
@@ -251,16 +254,21 @@ export function orderToText(order, { title = 'Order', date = null } = {}) {
  * there so the file still reconciles on our side.
  */
 export function orderRows(order) {
+  const lines = asList(order.lines);
+  const quoted = /^[A-Z]{3}$/.test(order.currency || '') && lines.some(l => Number.isFinite(l.price));
+  const priceCells = (l) => Number.isFinite(l.price)
+    ? [l.price.toFixed(2), (l.qty*l.price).toFixed(2), order.currency] : ['', '', ''];
   // Same CWE-1236 guard as every other CSV export: the sheet is opened
   // in a spreadsheet, and names, codes, SKUs, and units are free text.
   return [
-    ['Supplier code', 'SKU', 'Product', 'Quantity', 'Unit'],
-    ...asList(order.lines).map((l) => [
+    ['Supplier code', 'SKU', 'Product', 'Quantity', 'Unit', ...(quoted ? ['Unit price', 'Line total', 'Currency'] : [])],
+    ...lines.map((l) => [
       escapeFormula(l.code || ''),
       escapeFormula(l.sku || ''),
       escapeFormula(l.name),
       l.qty,
       escapeFormula(l.unit || 'each'),
+      ...(quoted ? priceCells(l) : []),
     ]),
   ];
 }
