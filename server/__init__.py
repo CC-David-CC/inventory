@@ -8,7 +8,7 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from webos_storage.policy import Denied, exact, parts
+from webos_storage.policy import Denied, exact, integer, parts
 from webos_storage.team_projects import TEAM_CATALOG_FIELDS, TEAM_FIELDS, dispatch_project
 
 
@@ -129,6 +129,28 @@ REGIONAL_FIELDS = {
 }
 REGIONAL_WRITES = ('regional-offer', 'regional-accept', 'regional-clear', 'regional-dispatch',
                    'regional-fleet', 'regional-attach-charge', 'regional-receive')
+
+CONSIGN_SOURCE = ('project', 'revision')
+CONSIGN_ORIGIN = ('business', *CONSIGN_SOURCE, 'stockroom', 'stockRevision')
+CONSIGN_FIELDS = {
+    'consign-list': (),
+    'consign-details': ('consignment',),
+    'consign-pdf': ('consignment',),
+    'consign-offer-options': CONSIGN_ORIGIN,
+    'consign-offer': ('consignment', *CONSIGN_ORIGIN, 'terms'),
+    'consign-warehouse-options': ('consignment', 'business', *CONSIGN_SOURCE),
+    'consign-accept': ('consignment', 'digest', 'business', *CONSIGN_SOURCE, 'location', 'operator'),
+    'consign-dispatch': ('consignment',),
+    'consign-receive': ('consignment', 'quantity'),
+    'consign-count': ('consignment', 'entry', 'quantity', 'note'),
+    'consign-accounts': ('consignment', *CONSIGN_SOURCE),
+    'consign-bind-ledger': ('consignment', *CONSIGN_SOURCE, 'book', 'bank', 'income', 'payable'),
+    'consign-move': ('consignment', 'entry', 'kind', 'quantity', 'reference', 'amount'),
+    'consign-return': ('consignment', 'entry', 'quantity'),
+    'consign-remit': ('consignment', 'entry', 'amount', 'reference'),
+}
+CONSIGN_WRITES = ('consign-offer', 'consign-accept', 'consign-dispatch', 'consign-receive', 'consign-count',
+                  'consign-bind-ledger', 'consign-move', 'consign-return', 'consign-remit')
 
 
 def identifier(value):
@@ -454,6 +476,51 @@ def regional_value(request, field):
     raise Denied('Review the regional shipment form')
 
 
+def consign_person(value):
+    if not isinstance(value, str) or not value.startswith('user:'):
+        raise Denied('Choose the named consignee or warehouse operator')
+    identifier(value[5:])
+    return value
+
+
+def consign_terms(value):
+    if not isinstance(value, dict):
+        raise Denied('Review the consignment terms')
+    exact(value, ('contract', 'document', 'pdf', 'location', 'product', 'quantity', 'consignee', 'commissionBps'))
+    if not isinstance(value['pdf'], str) or not re.fullmatch(r'[a-f0-9]{64}', value['pdf']):
+        raise Denied('Choose the original consignment PDF')
+    keys = {k:regional_text(value[k],160) for k in ('contract','document','location','product')}
+    return Jsonb({**value, **keys, 'quantity':production_quantity(value['quantity'], .001),
+                 'consignee':consign_person(value['consignee']), 'commissionBps':integer(value['commissionBps'],0,9999)})
+
+
+def consign_value(request, field):
+    value = request[field]
+    if field in ('consignment', 'business', 'project', 'stockroom', 'entry'):
+        return UUID(identifier(value))
+    if field in ('revision', 'stockRevision'):
+        project_revision(identifier(request['project' if field=='revision' else 'stockroom']),value)
+        return value
+    if field=='terms':
+        return consign_terms(value)
+    if field=='digest' and isinstance(value,str) and re.fullmatch(r'[a-f0-9]{64}',value):
+        return value
+    if field=='operator':
+        return consign_person(value)
+    if field=='quantity':
+        return Jsonb(production_quantity(value,0 if request['operation']=='consign-count' else .001))
+    if field=='amount':
+        if request.get('kind')=='return' and value is None:
+            return None
+        if request.get('kind')!='return':
+            return integer(value,1,9_007_199_254_740_991)
+    if field=='kind' and value in ('sale','return'):
+        return value
+    if field in ('location','note','book','bank','income','payable','reference'):
+        return regional_text(value,400 if field=='note' else 160)
+    raise Denied('Review the consignment form')
+
+
 def workflow_request(store, principal, request, fields, value, writes):
     operation = request['operation']
     exact(request,('resource','operation',*fields))
@@ -501,6 +568,11 @@ def dispatch(store, principal, request):
     if operation in REGIONAL_FIELDS:
         result = workflow_request(store, principal, request, REGIONAL_FIELDS[operation], regional_value, REGIONAL_WRITES)
         if operation in ('regional-dispatch', 'regional-receive'):
+            notify(store, principal)
+        return result
+    if operation in CONSIGN_FIELDS:
+        result = workflow_request(store, principal, request, CONSIGN_FIELDS[operation], consign_value, CONSIGN_WRITES)
+        if operation in ('consign-dispatch', 'consign-return', 'consign-move', 'consign-remit'):
             notify(store, principal)
         return result
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:
