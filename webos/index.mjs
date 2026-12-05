@@ -15,6 +15,8 @@ export function mount(host) {
   view.ready.then(async () => {
     const context = await host.storage.workspaceFileContext();
     if (!context.valid() || controller.signal.aborted) return;
+    const {installCommunityPrograms} = await import('./community-programs.mjs');
+    installCommunityPrograms(view,context,controller.signal,host,'supplies');
     const {installTeamProjects} = await import('./team-projects.mjs');
     const {installStockPosting} = await import('./native/stock-posting.mjs');
     await installTeamProjects(view,context,controller.signal,manifest);
