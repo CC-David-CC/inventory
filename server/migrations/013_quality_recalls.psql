@@ -385,7 +385,7 @@ BEGIN
         RAISE EXCEPTION 'Save and choose your own original Help Desk ticket' USING ERRCODE='WF409'; END IF;
     wanted_title:='Return for recall '||s.id;
     SELECT a->>0 INTO ticket_key FROM jsonb_array_elements(webos_helpdesk.read_native(who,f.id,f.ordinal)->'records') a
-        WHERE a->>0 ~ '^hd:[A-Za-z0-9_-]+:t:[0-9]+$' AND a#>>'{1,subject}'=wanted_title;
+        WHERE a->>0 ~ '^hd:[A-Za-z0-9_-]+:t:[0-9]+$' AND a#>>'{1,value,subject}'=wanted_title;
     IF NOT FOUND THEN RAISE EXCEPTION 'Save the Help Desk ticket with the exact return subject' USING ERRCODE='WF409'; END IF;
     IF EXISTS(SELECT FROM webos_inventory.recall_case c JOIN webos_exchange.file_revision t ON t.revision=c.ticket
         WHERE (t.owner_subject,t.item,c.ticket_key)=(who,help_book,ticket_key)) THEN
