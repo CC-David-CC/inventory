@@ -295,6 +295,7 @@ BEGIN
     WITH parcel AS MATERIALIZED (
         SELECT w.facts,w.lines FROM webos_inventory.farm_work(team,who,data) w
         WHERE w.facts#>>'{work,parcel}'=anchor->>'parcel'
+          AND split_part(w.facts#>>'{work,propertyRevision}','.',1)=split_part(anchor->>'propertyRevision','.',1)
           AND (w.facts#>>'{work,day}')::date BETWEEN first_day AND last_day
     ), selected AS MATERIALIZED (
         SELECT p.* FROM parcel p WHERE (p.facts#>>'{work,targetKind}',p.facts#>>'{work,target}')
