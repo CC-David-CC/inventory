@@ -26,6 +26,7 @@ export function mount(host) {
     const {installWholesaleOrders} = await import('./native/wholesale-orders.mjs');
     const {installCountApprovals} = await import('./native/count-approvals.mjs');
     const {installBranchTransfers} = await import('./native/branch-transfers.mjs');
+    const {installVanStock} = await import('./van-stock.mjs');
     await installTeamProjects(view,context,controller.signal,manifest);
     if (context.valid() && !controller.signal.aborted) {
       installStockPosting(view,context,controller.signal);
@@ -36,6 +37,7 @@ export function mount(host) {
       installWholesaleOrders(view,host,context,controller.signal);
       installCountApprovals(view,context,controller.signal);
       installBranchTransfers(view,context,controller.signal);
+      installVanStock(view,context,controller.signal,false);
     }
   }).catch(error => {
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Stock posting unavailable.',error.message);
