@@ -1,0 +1,419 @@
+BEGIN;
+
+CREATE TABLE webos_inventory.count_submission (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    route uuid NOT NULL REFERENCES webos_accounting.route,
+    worker text NOT NULL REFERENCES webos_identity.subject,
+    session_id text NOT NULL,
+    basis bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    observation bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    facts jsonb NOT NULL,
+    digest text NOT NULL CHECK(digest ~ '^[0-9a-f]{64}$'),
+    submitted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(route,worker,session_id)
+);
+CREATE TABLE webos_inventory.count_decision (
+    submission uuid PRIMARY KEY REFERENCES webos_inventory.count_submission,
+    manager text NOT NULL REFERENCES webos_identity.subject,
+    decided_at timestamptz NOT NULL,
+    accepted bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    journal uuid UNIQUE REFERENCES webos_accounting.event,
+    decline_note text CHECK(length(btrim(decline_note)) BETWEEN 1 AND 300),
+    CHECK((accepted IS NULL) <> (decline_note IS NULL)),
+    CHECK(journal IS NULL OR accepted IS NOT NULL)
+);
+ALTER TABLE webos_inventory.count_submission ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.count_decision ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_inventory.count_books(who text,code text)
+RETURNS TABLE(item uuid,title text,revision text,local_id text,name text,key bigint)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT f.id,f.title,f.id::text||'.'||f.ordinal,b.local_id,
+        coalesce(nullif(b.profile->>'name',''),nullif(b.backup_header#>>'{settings,company,name}',''),b.local_id),b.book
+    FROM webos_files.current_app_project f JOIN webos_accounting.snapshot s
+        ON (s.owner_subject,s.item,s.ordinal)=(f.subject,f.id,f.ordinal)
+    JOIN webos_accounting.book b USING(snapshot)
+    WHERE f.subject=who AND f.codec='accounting/1-json-1'
+      AND coalesce(b.backup_header#>>'{settings,currency}','USD')=code
+      AND NOT EXISTS(SELECT FROM webos_teams.working_copy c WHERE (c.worker,c.item)=(who,f.id))
+$$;
+
+CREATE FUNCTION webos_inventory.count_accounts(book_id bigint)
+RETURNS TABLE(id text,name text,kind text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT a.id,concat_ws(' · ',nullif(a.fields->>'number',''),a.fields->>'name'),
+         CASE a.fields->>'type' WHEN 'otherCurrentAsset' THEN 'inventory' ELSE 'variance' END
+    FROM webos_accounting.record a WHERE (a.book,a.collection)=(book_id,'accounts')
+        AND coalesce((a.fields->>'active')::boolean,true)
+        AND a.fields->>'type' IN ('otherCurrentAsset','expense','otherExpense','cogs')
+$$;
+
+CREATE FUNCTION webos_inventory.count_options(team uuid,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); source webos_files.current_app_project;
+    data jsonb; code text;
+BEGIN
+    source:=webos_inventory.replenish_book(team,who,item_id,expected);
+    IF NOT webos_files.app_available_to('accounting',who) THEN
+        RAISE EXCEPTION 'Accounting is unavailable' USING ERRCODE='42501';
+    END IF;
+    data:=webos_inventory.read_native(who,source.id,source.ordinal)#>'{backup,data}';
+    code:=data#>>'{settings,currency}';
+    RETURN jsonb_build_object('locations',data->'locations','currency',code,'books',
+        (SELECT coalesce(jsonb_agg(jsonb_build_object('project',b.item,'title',b.title,'revision',b.revision,
+                     'book',b.local_id,'name',b.name,'accounts',
+                     (SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.name,a.id),'[]') FROM webos_inventory.count_accounts(b.key) a))
+              ORDER BY b.title,b.name,b.item,b.local_id),'[]')
+         FROM webos_inventory.count_books(who,code) b
+         WHERE NOT EXISTS(SELECT FROM webos_teams.project p WHERE (p.owner_subject,p.item)=(who,b.item) AND p.business<>team)));
+END $$;
+
+CREATE FUNCTION webos_inventory.count_connect(team uuid,item_id uuid,expected text,location_id text,
+    accounting_id uuid,book_revision text,local_book text,asset text,variance text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); source webos_files.current_app_project;
+    destination webos_files.current_app_project; data jsonb; target_book bigint;
+    stock_project uuid; dest_project uuid; routed webos_accounting.route;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    source:=webos_inventory.replenish_book(team,who,item_id,expected);
+    destination:=webos_inventory.wholesale_source(who,team,accounting_id,book_revision,'accounting/1-json-1');
+    data:=webos_inventory.read_native(who,source.id,source.ordinal)#>'{backup,data}';
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(data->'locations') l WHERE l->>'id'=location_id) THEN
+        RAISE EXCEPTION 'Choose a named stockroom location' USING ERRCODE='22023';
+    END IF;
+    SELECT b.key INTO target_book FROM webos_inventory.count_books(who,data#>>'{settings,currency}') b
+        WHERE (b.item,b.revision,b.local_id)=(destination.id,book_revision,local_book);
+    IF target_book IS NULL OR asset IS NOT DISTINCT FROM variance OR
+       NOT EXISTS(SELECT FROM webos_inventory.count_accounts(target_book) a WHERE (a.id,a.kind)=(asset,'inventory')) OR
+       NOT EXISTS(SELECT FROM webos_inventory.count_accounts(target_book) a WHERE (a.id,a.kind)=(variance,'variance')) THEN
+        RAISE EXCEPTION 'Choose a matching Accounting book, inventory asset and variance expense account' USING ERRCODE='22023';
+    END IF;
+    stock_project:=webos_teams.bind_app_project(team,item_id,expected,'inventory/1-json-1');
+    dest_project:=webos_accounting.bind_app_book(team,accounting_id,book_revision);
+    SELECT * INTO routed FROM webos_accounting.route r WHERE (r.business,r.source_project,r.source_book,r.purpose)=
+        (team,stock_project,location_id,'inventory-stocktake');
+    IF FOUND THEN
+        IF (routed.destination,routed.destination_book) IS DISTINCT FROM (dest_project,local_book) OR
+           (SELECT jsonb_object_agg(m.source_account,m.target_account) FROM webos_accounting.account_mapping m
+            WHERE m.route=routed.route) IS DISTINCT FROM jsonb_build_object('inventory',asset,'variance',variance) THEN
+            RAISE EXCEPTION 'This location already uses a different Accounting route' USING ERRCODE='WF409';
+        END IF;
+    ELSE
+        INSERT INTO webos_accounting.route(business,source_project,source_book,destination,destination_book,starting_ordinal,purpose)
+            VALUES(team,stock_project,location_id,dest_project,local_book,source.ordinal,'inventory-stocktake')
+            RETURNING * INTO routed;
+        INSERT INTO webos_accounting.account_mapping VALUES(routed.route,'inventory',asset),(routed.route,'variance',variance);
+    END IF;
+    RETURN jsonb_build_object('route',routed.route);
+END $$;
+
+-- Use the accepted Team copy and the original edition from which it was taken.
+-- Product names, unit prices and expected counts always come from the original.
+CREATE FUNCTION webos_inventory.count_facts(who text,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE working webos_teams.working_copy; f webos_files.current_app_project; shared webos_teams.document_location;
+    routed webos_accounting.route; data jsonb; session jsonb; place jsonb; observations jsonb; row jsonb;
+    product jsonb; hand numeric; counted numeric; cents numeric; old_value numeric; new_value numeric; zone_name text;
+    entries jsonb:='[]'; seen jsonb:='{}'; counted_total integer:=0; source text;
+BEGIN
+    SELECT * INTO f FROM webos_files.current_app_project p WHERE (p.subject,p.id,p.codec)=(who,item_id,'inventory/1-json-1');
+    SELECT * INTO working FROM webos_teams.working_copy w WHERE (w.worker,w.item)=(who,item_id);
+    IF working.item IS NULL OR f.id IS NULL OR f.id::text||'.'||f.ordinal IS DISTINCT FROM expected THEN
+        RAISE EXCEPTION 'Open the latest saved Team stockroom copy' USING ERRCODE='WF409';
+    END IF;
+    shared:=webos_teams.assigned_document('inventory',working.business,working.project,'read');
+    IF shared.owner_subject=who OR EXISTS(SELECT FROM webos_teams.retired_project p
+         WHERE (p.business,p.project)=(working.business,working.project)) THEN
+        RAISE EXCEPTION 'An active stockroom shared by a separate manager is required' USING ERRCODE='42501';
+    END IF;
+    session:=webos_inventory.read_native(who,f.id,f.ordinal)#>'{workspace,stocktake}';
+    observations:=session->'rows';
+    IF coalesce(session->>'id','') !~ '^[A-Za-z0-9_-]{1,128}$'
+       OR coalesce(session->>'startedAt','') !~ '^[0-9]{1,15}$'
+       OR jsonb_typeof(observations) IS DISTINCT FROM 'array'
+       OR jsonb_array_length(observations) NOT BETWEEN 1 AND 10000 THEN
+        RAISE EXCEPTION 'Record and save an in-progress Stocktake on the working copy' USING ERRCODE='WF409';
+    END IF;
+    source:=session#>>'{scope,locationId}';
+    SELECT * INTO routed FROM webos_accounting.route r
+        WHERE (r.business,r.source_project,r.source_book,r.purpose)=(working.business,working.project,source,'inventory-stocktake');
+    IF routed.route IS NULL THEN
+        RAISE EXCEPTION 'The manager must connect this location to Accounting before a count can be signed' USING ERRCODE='WF409';
+    END IF;
+    data:=webos_inventory.read_native(shared.owner_subject,shared.item,working.base_ordinal)#>'{backup,data}';
+    SELECT l INTO place FROM jsonb_array_elements(data->'locations') l WHERE l->>'id'=source;
+    IF place IS NULL THEN RAISE EXCEPTION 'Count a named location from the original stockroom' USING ERRCODE='WF409'; END IF;
+    zone_name:=coalesce(nullif(place->>'timeZone',''),'UTC');
+    IF NOT EXISTS(SELECT FROM pg_timezone_names z WHERE z.name=zone_name) THEN
+        RAISE EXCEPTION 'Correct the stockroom time zone' USING ERRCODE='WF409';
+    END IF;
+    FOR row IN SELECT x FROM jsonb_array_elements(observations) x LOOP
+        SELECT p INTO product FROM jsonb_array_elements(data->'products') p
+            WHERE p->>'id'=row->>'productId' AND p->>'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell';
+        IF product IS NULL OR seen?(row->>'productId') OR product->>'unit' IS DISTINCT FROM row->>'unit' THEN
+            RAISE EXCEPTION 'Recreate the count with the products and units on the original stockroom copy' USING ERRCODE='WF409';
+        END IF;
+        seen:=seen||jsonb_build_object(row->>'productId',true);
+        IF row->'counted'='null' OR NOT row?'counted' THEN CONTINUE; END IF;
+        hand:=coalesce((product->'stock'->>source)::numeric,0);
+        counted:=webos_inventory.units(row->'counted',product->>'unit'='each')::numeric/1000;
+        IF counted<0 OR webos_inventory.units(row->'expected',product->>'unit'='each')::numeric/1000<>hand THEN
+            RAISE EXCEPTION 'A count must use the original quantity and a nonnegative observation' USING ERRCODE='WF409';
+        END IF;
+        cents:=coalesce((product->>'cost')::numeric,0)*100;
+        old_value:=round(hand*cents);
+        new_value:=round(counted*cents);
+        IF greatest(old_value,new_value)>9007199254740991 THEN
+            RAISE EXCEPTION 'The inventory value is outside the supported range' USING ERRCODE='22023';
+        END IF;
+        counted_total:=counted_total+1;
+        entries:=entries||jsonb_build_array(jsonb_build_object('productId',product->'id','name',product->'name',
+            'sku',coalesce(product->>'sku',''),'unit',product->'unit','bin',coalesce(row->>'bin',''),
+            'expected',trim_scale(hand),'counted',trim_scale(counted),'delta',trim_scale(counted-hand),
+            'unitCents',cents,'beforeCents',old_value,'afterCents',new_value,'changeCents',new_value-old_value,
+            'tracked',product->'trackExpiry','lots',product->'lots'->source));
+    END LOOP;
+    IF counted_total=0 THEN RAISE EXCEPTION 'Record at least one observed quantity' USING ERRCODE='22023'; END IF;
+    RETURN jsonb_build_object('route',routed.route,'basis',shared.item::text||'.'||working.base_ordinal,
+        'observation',expected,'stockroom',shared.name,
+        'session',session->>'id','startedAt',(session->>'startedAt')::bigint,'location',place->'id',
+        'label',place->'name','category',left(coalesce(session#>>'{scope,category}',''),160),
+        'blind',session->>'blind'='true','sortBy',CASE WHEN session->>'sortBy'='bin' THEN 'bin' ELSE 'name' END,
+        'currency',data#>'{settings,currency}','zone',zone_name,'total',jsonb_array_length(observations),'counted',counted_total,'lines',entries);
+END $$;
+
+CREATE FUNCTION webos_inventory.count_preview(item_id uuid,expected text) RETURNS jsonb
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_inventory.count_facts(webos_inventory.replenish_actor('read'),item_id,expected)
+$$;
+
+CREATE FUNCTION webos_inventory.count_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); s webos_inventory.count_submission; d webos_inventory.count_decision;
+    routed webos_accounting.route; source webos_teams.project; accepted_token text; journal_token text; manager_access boolean;
+BEGIN
+    SELECT * INTO s FROM webos_inventory.count_submission WHERE id=wanted;
+    SELECT * INTO routed FROM webos_accounting.route WHERE route=s.route;
+    SELECT * INTO source FROM webos_teams.project WHERE (business,project)=(routed.business,routed.source_project);
+    manager_access:=source.owner_subject=who AND webos_inventory.replenish_buyer(routed.business,who);
+    IF s.id IS NULL OR (s.worker<>who AND manager_access IS DISTINCT FROM true) THEN
+        RAISE EXCEPTION 'Count is unavailable' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO d FROM webos_inventory.count_decision WHERE submission=s.id;
+    SELECT token INTO accepted_token FROM webos_exchange.revision_info WHERE revision=d.accepted;
+    IF manager_access THEN
+        SELECT j.item::text||'.'||j.ordinal INTO journal_token FROM webos_accounting.delivery j WHERE j.event=d.journal;
+    END IF;
+    RETURN jsonb_build_object('id',s.id,'facts',s.facts-ARRAY['basisRef','observationRef'],'digest',s.digest,
+        'submittedAt',s.submitted_at,'submittedBy',s.worker,
+        'storekeeper',coalesce((SELECT a.username FROM webos_identity.account a WHERE a.subject=s.worker),s.worker),
+        'canDecide',coalesce(manager_access AND d.submission IS NULL,false),
+        'state',CASE WHEN d.submission IS NULL THEN 'submitted' WHEN d.accepted IS NULL THEN 'declined' ELSE 'accepted' END,
+        'decidedAt',d.decided_at,'decidedBy',d.manager,'declineNote',d.decline_note,
+        'manager',coalesce((SELECT a.username FROM webos_identity.account a WHERE a.subject=d.manager),d.manager),
+        'stockRevision',accepted_token,'journal',CASE WHEN manager_access THEN d.journal END,'journalRevision',journal_token);
+END $$;
+
+CREATE FUNCTION webos_inventory.count_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read');
+BEGIN
+    RETURN jsonb_build_object('businesses',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',b.id,'name',b.name)
+        ORDER BY b.name,b.id),'[]') FROM webos_teams.business b WHERE webos_inventory.replenish_buyer(b.id,who)),
+        'counts',(SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.submitted_at DESC,t.id),'[]') FROM (
+        SELECT s.id,s.submitted_at,s.facts->>'stockroom' AS stockroom,s.facts->>'label' AS location,
+            coalesce(a.username,s.worker) AS storekeeper,s.facts->>'counted' AS counted,
+            CASE WHEN d.submission IS NULL THEN 'submitted' WHEN d.accepted IS NULL THEN 'declined' ELSE 'accepted' END AS state
+        FROM webos_inventory.count_submission s JOIN webos_accounting.route r USING(route)
+        JOIN webos_teams.project p ON (p.business,p.project)=(r.business,r.source_project)
+        LEFT JOIN webos_inventory.count_decision d ON d.submission=s.id
+        LEFT JOIN webos_identity.account a ON a.subject=s.worker
+        WHERE s.worker=who OR (p.owner_subject=who AND webos_inventory.replenish_buyer(r.business,who))
+        ORDER BY s.submitted_at DESC,s.id LIMIT 100) t));
+END $$;
+
+CREATE FUNCTION webos_inventory.count_submit(item_id uuid,expected text,reasons jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); snapshot jsonb; s webos_inventory.count_submission;
+    row jsonb; reason jsonb; entries jsonb:='[]'; saved_digest text; varied integer:=0;
+    basis_ref bigint; observation_ref bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    snapshot:=webos_inventory.count_facts(who,item_id,expected);
+    FOR row IN SELECT x FROM jsonb_array_elements(snapshot->'lines') x LOOP
+        IF (row->>'delta')::numeric<>0 THEN
+            reason:=reasons->(row->>'productId');
+            IF coalesce(reason->>'reason','') NOT IN ('spoilage','breakage','correction')
+               OR length(btrim(coalesce(reason->>'note',''))) NOT BETWEEN 1 AND 300 THEN
+                RAISE EXCEPTION 'Explain every quantity difference' USING ERRCODE='22023';
+            END IF;
+            row:=row||jsonb_build_object('reason',reason->>'reason','note',btrim(reason->>'note'));
+            varied:=varied+1;
+        END IF;
+        entries:=entries||jsonb_build_array(row);
+    END LOOP;
+    IF jsonb_typeof(reasons) IS DISTINCT FROM 'object' OR varied<>(SELECT count(*) FROM jsonb_object_keys(reasons)) THEN
+        RAISE EXCEPTION 'Enter reasons only for the differences in this count' USING ERRCODE='22023';
+    END IF;
+    SELECT webos_exchange.reference(p.owner_subject,p.item,c.base_ordinal) INTO STRICT basis_ref
+        FROM webos_teams.working_copy c JOIN webos_teams.project p USING(business,project)
+        WHERE (c.worker,c.item)=(who,item_id);
+    observation_ref:=webos_exchange.reference(who,item_id,split_part(expected,'.',2)::bigint);
+    snapshot:=snapshot||jsonb_build_object('lines',entries,'basisRef',basis_ref,'observationRef',observation_ref);
+    saved_digest:=encode(sha256(convert_to(snapshot::text,'UTF8')),'hex');
+    SELECT * INTO s FROM webos_inventory.count_submission c
+        WHERE (c.route,c.worker,c.session_id)=((snapshot->>'route')::uuid,who,snapshot->>'session');
+    IF FOUND THEN
+        IF s.digest<>saved_digest THEN
+            RAISE EXCEPTION 'This Stocktake was already signed. Start a fresh count to submit revised observations' USING ERRCODE='WF409';
+        END IF;
+    ELSE
+        INSERT INTO webos_inventory.count_submission(route,worker,session_id,basis,observation,facts,digest)
+        VALUES((snapshot->>'route')::uuid,who,snapshot->>'session',basis_ref,observation_ref,snapshot,saved_digest) RETURNING * INTO s;
+    END IF;
+    RETURN webos_inventory.count_details(s.id);
+END $$;
+
+CREATE FUNCTION webos_inventory.count_apply(doc jsonb,s webos_inventory.count_submission,
+    location_id text,stamp timestamptz) RETURNS jsonb
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE at_ms bigint:=floor(extract(epoch FROM stamp)*1000)::bigint; row jsonb; product record;
+    revised jsonb; change numeric; entries jsonb:='[]'; activity jsonb:='[]'; history jsonb;
+    amount numeric; loss numeric:=0; gain numeric:=0; units_over numeric:=0; units_short numeric:=0;
+    measured int:=0; adjusted int:=0; counted_total int:=(s.facts->>'counted')::int; total int:=(s.facts->>'total')::int;
+    record_id text:='approved-'||s.id;
+BEGIN
+    IF doc#>'{backup,data,settings,currency}' IS DISTINCT FROM s.facts->'currency' OR
+       NOT EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,data,locations}') l
+                  WHERE l->>'id'=location_id AND l->'name'=s.facts->'label'
+                    AND coalesce(nullif(l->>'timeZone',''),'UTC')=s.facts->>'zone') THEN
+        RAISE EXCEPTION 'The location or stockroom currency changed. Request a fresh count' USING ERRCODE='WF409';
+    END IF;
+    FOR row IN SELECT x FROM jsonb_array_elements(s.facts->'lines') x LOOP
+        SELECT p.value,p.n INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY p(value,n)
+            WHERE p.value->>'id'=row->>'productId' AND p.value->>'archived' IS DISTINCT FROM 'true'
+               AND p.value->>'kit' IS DISTINCT FROM 'sell';
+        IF NOT FOUND OR (product.value->'unit',coalesce((product.value->>'cost')::numeric,0)*100,
+             coalesce((product.value->'stock'->>location_id)::numeric,0),product.value->'trackExpiry',product.value->'lots'->location_id)
+             IS DISTINCT FROM (row->'unit',(row->>'unitCents')::numeric,
+             (row->>'expected')::numeric,row->'tracked',nullif(row->'lots','null')) THEN
+            RAISE EXCEPTION 'Counted stock or its cost changed. Request a fresh count' USING ERRCODE='WF409';
+        END IF;
+        change:=(row->>'delta')::numeric;
+        IF change=0 THEN CONTINUE; END IF;
+        amount:=(row->>'changeCents')::numeric/100;
+        loss:=loss+greatest(-amount,0);
+        gain:=gain+greatest(amount,0);
+        IF row->>'unit'='each' THEN
+            units_over:=units_over+greatest(change,0);
+            units_short:=units_short+greatest(-change,0);
+        ELSE measured:=measured+1;
+        END IF;
+        adjusted:=adjusted+1;
+        revised:=webos_inventory.apply_movement(product.value,location_id,change,at_ms);
+        doc:=jsonb_set(doc,ARRAY['backup','data','products',(product.n-1)::text],revised);
+        entries:=entries||jsonb_build_array((row-ARRAY['unitCents','beforeCents','afterCents','changeCents','tracked','lots'])||
+            jsonb_build_object('value',amount));
+        activity:=activity||jsonb_build_array(jsonb_build_object('id',record_id||'-'||adjusted,
+            'at',at_ms,'kind','recount','productId',row->'productId','name',row->'name','unit',row->'unit',
+            'delta',change,'quantity',revised->'quantity','locationId',location_id,'locationName',s.facts->'label',
+            'countApproval',s.id,'reason',row->'reason','note',(row->>'reason')||' · '||(row->>'note')));
+    END LOOP;
+    SELECT coalesce(jsonb_agg(CASE WHEN i<=11 OR NOT value?'lines' THEN value ELSE value-'lines'||
+             jsonb_build_object('rolled',true,'valueOver',coalesce(value->'valueOver',
+                 to_jsonb(coalesce((SELECT sum(greatest((x->>'value')::numeric,0)) FROM jsonb_array_elements(value->'lines') x),0))),
+                'valueShort',coalesce(value->'valueShort',
+                 to_jsonb(coalesce((SELECT sum(greatest(-(x->>'value')::numeric,0)) FROM jsonb_array_elements(value->'lines') x),0))))
+             END ORDER BY i),'[]') INTO history
+    FROM jsonb_array_elements(coalesce(doc#>'{backup,data,stocktakes}','[]')) WITH ORDINALITY t(value,i)
+    WHERE i<60;
+    history:=jsonb_build_array(jsonb_build_object('id',record_id,'startedAt',s.facts->'startedAt','committedAt',at_ms,
+        'scope',jsonb_build_object('locationId',location_id,'category',s.facts->'category','label',s.facts->'label'),
+        'blind',s.facts->'blind','sortBy',s.facts->'sortBy','total',total,'counted',counted_total,'skipped',total-counted_total,
+        'matched',counted_total-adjusted,'adjusted',adjusted,'varied',adjusted,'unitsOver',units_over,'unitsShort',units_short,
+        'measured',measured,'value',gain-loss,'valueOver',gain,'valueShort',loss,'lines',entries,'countApproval',s.id))||history;
+    RETURN jsonb_set(jsonb_set(doc,'{backup,data,stocktakes}',history),'{backup,data,activity}',
+        activity||(doc#>'{backup,data,activity}'));
+END $$;
+
+CREATE FUNCTION webos_inventory.count_decide(wanted uuid,expected_digest text,decline_note text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); s webos_inventory.count_submission; d webos_inventory.count_decision;
+    routed webos_accounting.route; source webos_teams.project; dest webos_teams.project; f webos_files.current_app_project;
+    doc jsonb; stamp timestamptz:=clock_timestamp(); accepted_ref bigint; journal_id uuid; account_book bigint;
+    entries jsonb; asset text; variance text; day date; code text; close_day text; memo text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO s FROM webos_inventory.count_submission WHERE id=wanted;
+    SELECT * INTO routed FROM webos_accounting.route WHERE route=s.route;
+    SELECT * INTO source FROM webos_teams.project WHERE (business,project)=(routed.business,routed.source_project);
+    IF source.owner_subject IS DISTINCT FROM who OR NOT webos_inventory.replenish_buyer(routed.business,who) OR s.worker=who THEN
+        RAISE EXCEPTION 'Only the original stockroom manager can decide this count' USING ERRCODE='42501';
+    END IF;
+    IF s.digest IS DISTINCT FROM expected_digest THEN
+        RAISE EXCEPTION 'Reopen the signed count before deciding' USING ERRCODE='WF409';
+    END IF;
+    SELECT * INTO d FROM webos_inventory.count_decision WHERE submission=s.id;
+    IF FOUND THEN
+        IF d.decline_note IS DISTINCT FROM decline_note THEN
+            RAISE EXCEPTION 'This count already has a signed decision' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_inventory.count_details(s.id);
+    END IF;
+    IF decline_note IS NOT NULL THEN
+        INSERT INTO webos_inventory.count_decision VALUES(s.id,who,stamp,NULL,NULL,decline_note);
+        RETURN webos_inventory.count_details(s.id);
+    END IF;
+    SELECT * INTO dest FROM webos_teams.project WHERE (business,project)=(routed.business,routed.destination);
+    IF dest.owner_subject IS DISTINCT FROM who OR EXISTS(SELECT FROM webos_teams.retired_project p
+          WHERE p.business=routed.business AND p.project IN (source.project,dest.project)) THEN
+        RAISE EXCEPTION 'The count needs active original Inventory and Accounting projects' USING ERRCODE='WF409';
+    END IF;
+    f:=webos_inventory.wholesale_source(who,routed.business,source.item,NULL,'inventory/1-json-1');
+    doc:=webos_inventory.count_apply(webos_inventory.read_native(who,f.id,f.ordinal),s,routed.source_book,stamp);
+    code:=s.facts->>'currency';
+    SELECT p.target_account INTO STRICT asset FROM webos_accounting.account_mapping p
+        WHERE (p.route,p.source_account)=(routed.route,'inventory');
+    SELECT p.target_account INTO STRICT variance FROM webos_accounting.account_mapping p
+        WHERE (p.route,p.source_account)=(routed.route,'variance');
+    SELECT jsonb_agg(jsonb_build_array(line.account,line.cents,
+           concat_ws(' · ',nullif(x->>'sku',''),x->>'name',x->>'reason',x->>'note')) ORDER BY n,line.position)
+      INTO entries FROM jsonb_array_elements(s.facts->'lines') WITH ORDINALITY facts(x,n)
+      CROSS JOIN LATERAL (VALUES(1,asset,(x->>'changeCents')::bigint),(2,variance,-(x->>'changeCents')::bigint))
+          line(position,account,cents) WHERE line.cents<>0;
+    IF entries IS NOT NULL THEN
+        day:=(stamp AT TIME ZONE (s.facts->>'zone'))::date;
+        SELECT b.key,a.backup_header#>>'{settings,closeDate}' INTO account_book,close_day
+           FROM webos_inventory.count_books(who,code) b JOIN webos_accounting.book a ON a.book=b.key
+           WHERE (b.item,b.local_id)=(dest.item,routed.destination_book);
+        IF account_book IS NULL OR NOT webos_files.app_available_to('accounting',who) OR
+           coalesce(close_day,'')>=day::text OR
+           NOT EXISTS(SELECT FROM webos_inventory.count_accounts(account_book) a WHERE (a.id,a.kind)=(asset,'inventory')) OR
+           NOT EXISTS(SELECT FROM webos_inventory.count_accounts(account_book) a WHERE (a.id,a.kind)=(variance,'variance')) THEN
+            RAISE EXCEPTION 'The Accounting book, posting period or mapped accounts are unavailable' USING ERRCODE='WF409';
+        END IF;
+    END IF;
+    accepted_ref:=webos_inventory.production_stock_edition(f,doc,who,stamp);
+    IF entries IS NOT NULL THEN
+        memo:='Stock count · '||(s.facts->>'label')||' · '||s.id;
+        journal_id:=webos_accounting.emit(routed,s.id::text,f.ordinal+1,'inventory-stocktake',day,code,memo,entries,NULL,NULL);
+        INSERT INTO webos_accounting.source_decision VALUES(routed.route,s.id::text,s.digest,journal_id);
+    END IF;
+    INSERT INTO webos_inventory.count_decision VALUES(s.id,who,stamp,accepted_ref,journal_id,NULL);
+    RETURN webos_inventory.count_details(s.id);
+END $$;
+
+REVOKE ALL ON webos_inventory.count_submission,webos_inventory.count_decision FROM PUBLIC;
+REVOKE ALL ON FUNCTION webos_inventory.count_books(text,text),webos_inventory.count_accounts(bigint),
+    webos_inventory.count_options(uuid,uuid,text),webos_inventory.count_connect(uuid,uuid,text,text,uuid,text,text,text,text),
+    webos_inventory.count_facts(text,uuid,text),webos_inventory.count_preview(uuid,text),webos_inventory.count_details(uuid),
+    webos_inventory.count_list(),webos_inventory.count_submit(uuid,text,jsonb),
+    webos_inventory.count_apply(jsonb,webos_inventory.count_submission,text,timestamptz),
+    webos_inventory.count_decide(uuid,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_inventory.count_list(),webos_inventory.count_details(uuid),
+    webos_inventory.count_options(uuid,uuid,text),webos_inventory.count_connect(uuid,uuid,text,text,uuid,text,text,text,text),
+    webos_inventory.count_preview(uuid,text),webos_inventory.count_submit(uuid,text,jsonb),
+    webos_inventory.count_decide(uuid,text,text) TO :"files_role";
+
+COMMIT;

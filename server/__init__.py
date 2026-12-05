@@ -83,6 +83,20 @@ WHOLESALE_FIELDS = {
 }
 
 
+COUNT_SOURCE = ('business', 'project', 'revision')
+COUNT_COPY = ('project', 'revision')
+COUNT_FIELDS = {
+    'count-list': (),
+    'count-details': ('submission',),
+    'count-options': COUNT_SOURCE,
+    'count-connect': (*COUNT_SOURCE, 'location', 'accounting', 'accountingRevision', 'book', 'asset', 'variance'),
+    'count-preview': COUNT_COPY,
+    'count-submit': (*COUNT_COPY, 'reasons'),
+    'count-decide': ('submission', 'digest', 'declineNote'),
+}
+COUNT_WRITES = ('count-connect', 'count-submit', 'count-decide')
+
+
 def identifier(value):
     try:
         if isinstance(value, str) and str(UUID(value)) == value:
@@ -294,6 +308,36 @@ def wholesale_value(request, field):
     raise Denied('Review the wholesale order')
 
 
+def count_value(request, field):
+    value = request[field]
+    if field in ('business', 'project', 'accounting', 'submission'):
+        return UUID(identifier(value))
+    if field in ('revision', 'accountingRevision'):
+        source = 'project' if field == 'revision' else 'accounting'
+        project_revision(identifier(request[source]), value)
+        return value
+    if field == 'digest' and isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value):
+        return value
+    if field == 'declineNote' and value is None:
+        return None
+    limit = 300 if field == 'declineNote' else 160
+    if field in ('location', 'book', 'asset', 'variance', 'declineNote') and isinstance(value, str):
+        if 1 <= len(value.strip()) <= limit and '\x00' not in value:
+            return value.strip()
+    if field == 'reasons' and isinstance(value, dict) and len(value) <= 10000:
+        for product, explanation in value.items():
+            if not product or len(product) > 160 or '\x00' in product or not isinstance(explanation, dict):
+                raise Denied('Choose a reason for each difference')
+            exact(explanation, ('reason', 'note'))
+            reason, note = explanation['reason'], explanation['note']
+            if reason not in ('spoilage', 'breakage', 'correction') or not isinstance(note, str):
+                raise Denied('Choose a reason for each difference')
+            if not 1 <= len(note.strip()) <= 300 or '\x00' in note:
+                raise Denied('Explain each difference in 300 characters or fewer')
+        return Jsonb(value)
+    raise Denied('Review the stock count form')
+
+
 def workflow_request(store, principal, request, fields, value, writes):
     operation = request['operation']
     exact(request,('resource','operation',*fields))
@@ -328,6 +372,11 @@ def dispatch(store, principal, request):
     if operation in WHOLESALE_FIELDS:
         return workflow_request(store,principal,request,WHOLESALE_FIELDS[operation],wholesale_value,
                                 WHOLESALE_FIELDS.keys()-{'wholesale-list','wholesale-details','wholesale-options'})
+    if operation in COUNT_FIELDS:
+        result = workflow_request(store, principal, request, COUNT_FIELDS[operation], count_value, COUNT_WRITES)
+        if operation == 'count-decide':
+            notify(store, principal)
+        return result
     if operation in TEAM_FIELDS or operation in TEAM_CATALOG_FIELDS:
         result = dispatch_project(store,principal,request,app='inventory',catalog_projects=True)
         if operation == 'team-app-submit':

@@ -24,6 +24,7 @@ export function mount(host) {
     const {installProductionBatches} = await import('./native/production-batches.mjs');
     const {installQualityRecalls} = await import('./native/quality-recalls.mjs');
     const {installWholesaleOrders} = await import('./native/wholesale-orders.mjs');
+    const {installCountApprovals} = await import('./native/count-approvals.mjs');
     await installTeamProjects(view,context,controller.signal,manifest);
     if (context.valid() && !controller.signal.aborted) {
       installStockPosting(view,context,controller.signal);
@@ -32,6 +33,7 @@ export function mount(host) {
       installProductionBatches(view,host,context,controller.signal);
       installQualityRecalls(view,host,context,controller.signal);
       installWholesaleOrders(view,host,context,controller.signal);
+      installCountApprovals(view,context,controller.signal);
     }
   }).catch(error => {
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Stock posting unavailable.',error.message);

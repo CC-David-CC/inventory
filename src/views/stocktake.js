@@ -231,7 +231,8 @@ export function stocktakeView() {
           el('tbody', {}, lines.map((l) => el('tr', {},
             el('td', {},
               el('div.cell-main', {}, l.name),
-              l.sku ? el('div.cell-sub.mono', {}, l.sku) : null
+              l.sku ? el('div.cell-sub.mono', {}, l.sku) : null,
+              l.reason && l.note ? el('div.cell-sub', {}, l.reason[0].toUpperCase() + l.reason.slice(1) + ' · ' + l.note) : null
             ),
             el('td.num', {}, formatQtyIn(l.expected, l.unit)),
             el('td.num', {}, formatQtyIn(l.counted, l.unit)),
