@@ -110,7 +110,7 @@ CREATE FUNCTION webos_inventory.retail_publish(target uuid,team uuid,stock_id uu
     product_id text,shelf text,staging_area text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE who text:=webos_inventory.replenish_actor('replace');
-    p webos_teams.project; f webos_files.current_app_project; doc jsonb; product jsonb; l webos_inventory.retail_listing;
+    p webos_teams.project; f webos_files.current_app_project; doc jsonb; listed_product jsonb; l webos_inventory.retail_listing;
 BEGIN
     PERFORM pg_advisory_xact_lock(4831,0);
     IF NOT webos_inventory.replenish_buyer(team,who) THEN
@@ -121,20 +121,20 @@ BEGIN
     IF NOT FOUND THEN RAISE EXCEPTION 'Select the original team stockroom' USING ERRCODE='42501'; END IF;
     f:=webos_inventory.wholesale_source(who,team,stock_id,expected,'inventory/1-json-1');
     doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
-    SELECT value INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}')
+    SELECT value INTO listed_product FROM jsonb_array_elements(doc#>'{backup,data,products}')
         WHERE value->>'id'=product_id AND value->>'unit'='each' AND value->'archived' IS DISTINCT FROM 'true'
           AND value->>'kit' IS DISTINCT FROM 'sell' AND nullif(value->>'sku','') IS NOT NULL;
-    IF product IS NULL OR shelf=staging_area OR 2<>(SELECT count(*)
+    IF listed_product IS NULL OR shelf=staging_area OR 2<>(SELECT count(*)
         FROM jsonb_array_elements(doc#>'{backup,data,locations}') v WHERE v->>'id' IN (shelf,staging_area)) THEN
         RAISE EXCEPTION 'Choose a stocked unit barcode, selling shelf and separate staging location' USING ERRCODE='22023';
     END IF;
     INSERT INTO webos_inventory.retail_listing
         (id,business,stock_project,owner_subject,stockroom,product,sku,source,staging)
-    VALUES(target,team,p.project,who,stock_id,product_id,product->>'sku',shelf,staging_area)
+    VALUES(target,team,p.project,who,stock_id,product_id,listed_product->>'sku',shelf,staging_area)
     ON CONFLICT(business,stock_project,product,source) DO NOTHING;
     SELECT * INTO STRICT l FROM webos_inventory.retail_listing
         WHERE (business,stock_project,product,source)=(team,p.project,product_id,shelf);
-    IF (l.sku,l.staging) IS DISTINCT FROM (product->>'sku',staging_area) THEN
+    IF (l.sku,l.staging) IS DISTINCT FROM (listed_product->>'sku',staging_area) THEN
         RAISE EXCEPTION 'The original retail listing uses a different barcode or staging area' USING ERRCODE='WF409';
     END IF;
     RETURN jsonb_build_object('id',l.id,'item',webos_inventory.retail_item(l,doc));
