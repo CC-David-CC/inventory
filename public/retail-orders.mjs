@@ -150,12 +150,47 @@ export function installRetailOrders(studio, host, context, signal) {
       }));
     }
 
+    async function returns(listing) {
+      const {locations, returns: refunds} = await call('returns', {listing: listing.id});
+      content.replaceChildren(button('All retail orders', directory), node('h3', listing.item.name));
+      if (!refunds.length) content.append(node('p', 'No signed returns kept off the selling shelf.'));
+      for (const refund of refunds) {
+        const row = node('article');
+        row.append(node('h4', 'Refund #' + refund.number),
+          node('p', 'Original sale #' + refund.original + ' · ' + refund.quantity + ' returned'));
+        if (refund.quarantineRevision) {
+          row.append(node('p', 'Quarantined · ' + refund.reason));
+        } else if (locations.length) {
+          const location = choices('Quarantine location', locations);
+          const reason = node('input');
+          reason.type = 'text';
+          reason.maxLength = 600;
+          reason.required = true;
+          reason.setAttribute('aria-label', 'Damage reason');
+          const target = {listing: listing.id, route: refund.route, refund: refund.refund};
+          row.append(location, reason, button('Record quarantine', async () => {
+            if (!reason.value.trim()) {
+              status.textContent = 'Enter the damage reason.';
+              reason.focus();
+              return;
+            }
+            await call('quarantine', {...target, location: location.value, reason: reason.value.trim()});
+            await returns(listing);
+          }));
+        } else {
+          row.append(node('p', 'Add a quarantine location outside selling and staging stock.'));
+        }
+        content.append(row);
+      }
+    }
+
     function listingCard(listing) {
       const {item} = listing;
       const article = node('article');
       const price = new Intl.NumberFormat(undefined, {style: 'currency', currency: item.currency});
       article.append(node('h3', item.name), node('p', listing.business),
         node('p', price.format(item.price)), node('p', listing.available + ' available'));
+      if (listing.canWork) article.append(button('Quarantine a return', () => returns(listing)));
       if (listing.canReserve && listing.available > 0) {
         const quantity = node('input');
         quantity.type = 'number';

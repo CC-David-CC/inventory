@@ -1,0 +1,156 @@
+BEGIN;
+
+CREATE TABLE webos_inventory.retail_return (
+    route uuid REFERENCES webos_pos.till(route),
+    refund text,
+    product text,
+    listing uuid NOT NULL REFERENCES webos_inventory.retail_listing,
+    location text NOT NULL,
+    reason text NOT NULL CHECK(length(btrim(reason)) BETWEEN 1 AND 600),
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    stock_revision bigint NOT NULL UNIQUE REFERENCES webos_exchange.file_revision,
+    PRIMARY KEY(route,refund,product),
+    FOREIGN KEY(route,refund) REFERENCES webos_pos.acceptance(route,source_key)
+);
+ALTER TABLE webos_inventory.retail_return ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON webos_inventory.retail_return FROM PUBLIC;
+
+CREATE FUNCTION webos_inventory.retail_return_choices(l webos_inventory.retail_listing)
+RETURNS TABLE(route uuid,refund text,receipt jsonb,quantity numeric,revision bigint)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT a.route,a.source_key,r.body,sum(-(x->>'qty')::numeric),a.revision
+    FROM webos_inventory.till_route cfg
+    JOIN webos_inventory.till_product i USING(route)
+    JOIN webos_pos.stock_mapping m USING(route,sku)
+    JOIN webos_pos.acceptance a USING(route)
+    JOIN webos_exchange.revision_info f ON f.revision=a.revision
+    CROSS JOIN LATERAL webos_pos.receipt_rows(webos_pos.read_native(f.subject,f.id,f.ordinal)->'backup') r
+    CROSS JOIN LATERAL jsonb_array_elements(r.body->'lines') x
+    WHERE (cfg.business,cfg.destination,i.product,i.sku)=(l.business,l.stock_project,l.product,l.sku)
+        AND a.source_key='refund:'||r.id AND r.body->'restock'='false' AND x->>'productId'=m.product
+    GROUP BY a.route,a.source_key,r.body,a.revision
+$$;
+
+CREATE FUNCTION webos_inventory.retail_quarantine_locations(l webos_inventory.retail_listing,doc jsonb) RETURNS SETOF jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT v FROM jsonb_array_elements(doc#>'{backup,data,locations}') v
+    WHERE v->>'id' NOT IN (l.source,l.staging)
+      AND NOT EXISTS(SELECT FROM webos_inventory.retail_listing p WHERE
+          (p.business,p.stock_project)=(l.business,l.stock_project)
+          AND v->>'id' IN (p.source,p.staging))
+      AND NOT EXISTS(SELECT FROM webos_inventory.till_route cfg WHERE
+          (cfg.business,cfg.destination,cfg.location)=(l.business,l.stock_project,v->>'id'))
+$$;
+
+CREATE FUNCTION webos_inventory.retail_returns(listing_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); l webos_inventory.retail_listing;
+    f webos_files.current_app_project; doc jsonb;
+BEGIN
+    l:=webos_inventory.retail_access(listing_id,who);
+    IF NOT webos_inventory.retail_worker(l,who) THEN
+        RAISE EXCEPTION 'An assigned stockroom worker must handle the return' USING ERRCODE='42501';
+    END IF;
+    f:=webos_inventory.wholesale_source(l.owner_subject,l.business,l.stockroom,NULL,'inventory/1-json-1');
+    doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+    RETURN jsonb_build_object('locations',(SELECT coalesce(jsonb_agg(v ORDER BY v->>'name'),'[]')
+        FROM webos_inventory.retail_quarantine_locations(l,doc) v),'returns',(
+        SELECT coalesce(jsonb_agg(jsonb_build_object('route',r.route,'refund',r.refund,'number',r.receipt->'number',
+            'original',r.receipt->'refundOfNumber','quantity',r.quantity,'registerRevision',a.token,
+            'reason',m.reason,'quarantineRevision',s.token) ORDER BY a.ordinal DESC,r.refund),'[]')
+        FROM webos_inventory.retail_return_choices(l) r
+        JOIN webos_exchange.revision_info a ON a.revision=r.revision
+        LEFT JOIN webos_inventory.retail_return m ON (m.route,m.refund,m.product)=(r.route,r.refund,l.product)
+        LEFT JOIN webos_exchange.revision_info s ON s.revision=m.stock_revision));
+END
+$$;
+
+CREATE FUNCTION webos_inventory.retail_quarantine(listing_id uuid,register_route uuid,refund_key text,
+    location_id text,details text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); l webos_inventory.retail_listing;
+    f webos_files.current_app_project; r record; prior webos_inventory.retail_return;
+    doc jsonb; bin jsonb; p record; product jsonb; event jsonb; posted bigint;
+    stamp timestamptz:=clock_timestamp(); at_ms bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    l:=webos_inventory.retail_access(listing_id,who);
+    IF NOT webos_inventory.retail_worker(l,who) THEN
+        RAISE EXCEPTION 'An assigned stockroom worker must handle the return' USING ERRCODE='42501';
+    END IF;
+    details:=btrim(details);
+    IF nullif(details,'') IS NULL OR length(details)>600 THEN
+        RAISE EXCEPTION 'Record the damage reason' USING ERRCODE='22023';
+    END IF;
+    SELECT * INTO prior FROM webos_inventory.retail_return saved
+        WHERE (saved.route,saved.refund,saved.product)=(register_route,refund_key,l.product);
+    IF FOUND THEN
+        IF (prior.listing,prior.location,prior.reason) IS DISTINCT FROM (l.id,location_id,details) THEN
+            RAISE EXCEPTION 'This refund already has a signed quarantine entry' USING ERRCODE='WF409';
+        END IF;
+        RETURN jsonb_build_object('revision',(SELECT token FROM webos_exchange.revision_info WHERE revision=prior.stock_revision));
+    END IF;
+
+    SELECT * INTO r FROM webos_inventory.retail_return_choices(l) q WHERE (q.route,q.refund)=(register_route,refund_key);
+    IF NOT FOUND OR r.quantity<=0 THEN
+        RAISE EXCEPTION 'Choose a signed refund kept off the selling shelf' USING ERRCODE='WF409';
+    END IF;
+    f:=webos_inventory.wholesale_source(l.owner_subject,l.business,l.stockroom,NULL,'inventory/1-json-1');
+    doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+    SELECT v INTO bin FROM webos_inventory.retail_quarantine_locations(l,doc) v WHERE v->>'id'=location_id;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Select a location outside selling and staging stock' USING ERRCODE='22023'; END IF;
+    SELECT n,value INTO p FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY p(value,n)
+        WHERE (p.value->>'id',p.value->>'sku',p.value->>'unit')=(l.product,l.sku,'each')
+          AND p.value->'archived' IS DISTINCT FROM 'true' AND p.value->>'kit' IS DISTINCT FROM 'sell';
+    IF NOT FOUND THEN RAISE EXCEPTION 'The refund item is no longer in this stockroom' USING ERRCODE='WF409'; END IF;
+    at_ms:=floor(extract(epoch FROM stamp)*1000)::bigint;
+    product:=webos_inventory.apply_movement(p.value,location_id,r.quantity,at_ms);
+    event:=jsonb_build_object('id',gen_random_uuid(),'at',at_ms,'kind','add','reason','return','productId',l.product,
+        'name',product->'name','unit','each','locationId',location_id,'locationName',bin->'name','delta',r.quantity,
+        'quantity',product->'quantity','note',concat('Quarantine · refund #',r.receipt->>'number',
+            ' for sale #',r.receipt->>'refundOfNumber',' · ',details));
+    doc:=jsonb_set(doc,ARRAY['backup','data','products',(p.n-1)::text],product);
+    doc:=jsonb_set(doc,'{backup,data,activity}',jsonb_build_array(event)||(doc#>'{backup,data,activity}'));
+    posted:=webos_inventory.production_stock_edition(f,doc,who,stamp);
+    INSERT INTO webos_inventory.retail_return(route,refund,product,listing,location,reason,actor,stock_revision)
+        VALUES(register_route,refund_key,l.product,l.id,location_id,details,who,posted);
+    RETURN jsonb_build_object('revision',(SELECT token FROM webos_exchange.revision_info WHERE revision=posted));
+END
+$$;
+
+CREATE OR REPLACE FUNCTION webos_inventory.retail_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); l webos_inventory.retail_listing;
+    f webos_files.current_app_project; doc jsonb; item jsonb; orders jsonb; listings jsonb:='[]';
+BEGIN
+    FOR l IN SELECT t.* FROM webos_inventory.retail_listing t WHERE t.enabled AND (
+        webos_inventory.wholesale_customer(t.business,who) OR webos_inventory.retail_worker(t,who))
+        ORDER BY t.business,t.id LIMIT 200
+    LOOP
+        SELECT p.* INTO f FROM webos_files.current_app_project p
+            WHERE (p.subject,p.id,p.codec)=(l.owner_subject,l.stockroom,'inventory/1-json-1');
+        IF NOT FOUND THEN CONTINUE; END IF;
+        doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+        item:=webos_inventory.retail_item(l,doc);
+        IF item IS NULL THEN CONTINUE; END IF;
+        listings:=listings||jsonb_build_array(jsonb_build_object('id',l.id,'item',item,
+            'business',(SELECT b.name FROM webos_teams.business b WHERE b.id=l.business),
+            'available',greatest(0,webos_inventory.retail_available(f.subject,f.id,doc,l.product,l.source)),
+            'canReserve',webos_inventory.wholesale_customer(l.business,who),
+            'canWork',webos_inventory.retail_worker(l,who)));
+    END LOOP;
+    SELECT coalesce(jsonb_agg(webos_inventory.retail_details(o.id) ORDER BY o.created_at DESC,o.id),'[]') INTO orders
+    FROM (SELECT o.* FROM webos_inventory.retail_order o JOIN webos_inventory.retail_listing t ON t.id=o.listing
+        WHERE (o.customer=who AND webos_inventory.wholesale_customer(t.business,who))
+            OR webos_inventory.retail_worker(t,who) ORDER BY o.created_at DESC,o.id LIMIT 200) o;
+    RETURN jsonb_build_object('listings',listings,'orders',orders);
+END
+$$;
+
+REVOKE ALL ON FUNCTION webos_inventory.retail_return_choices(webos_inventory.retail_listing),
+    webos_inventory.retail_quarantine_locations(webos_inventory.retail_listing,jsonb),
+    webos_inventory.retail_returns(uuid),webos_inventory.retail_quarantine(uuid,uuid,text,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_inventory.retail_returns(uuid),
+    webos_inventory.retail_quarantine(uuid,uuid,text,text,text) TO :"files_role";
+
+COMMIT;

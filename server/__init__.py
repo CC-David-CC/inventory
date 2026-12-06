@@ -40,6 +40,8 @@ RETAIL_FIELDS = {
     'retail-details': ('order',),
     'retail-transition': ('order', 'state'),
     'retail-fleet': ('order', 'event', 'project', 'revision'),
+    'retail-returns': ('listing',),
+    'retail-quarantine': ('listing', 'route', 'refund', 'location', 'reason'),
 }
 
 FARM_SOURCE = ('business','project','revision')
@@ -311,7 +313,7 @@ def retail_value(request, field):
     value = request[field]
     if field in ('target', 'business', 'project', 'revision', 'product', 'location'):
         return replenish_value(request, field)
-    if field in ('listing', 'order'):
+    if field in ('listing', 'order', 'route'):
         return UUID(identifier(value))
     if field == 'staging' and isinstance(value, str) and '\x00' not in value and 1 <= len(value.encode()) <= 240:
         return value
@@ -323,6 +325,10 @@ def retail_value(request, field):
         return value
     if field == 'destination':
         return regional_text(value, 240)
+    if field == 'refund' and isinstance(value, str) and re.fullmatch(r'refund:[A-Za-z0-9_-]{1,128}', value):
+        return value
+    if field == 'reason':
+        return regional_text(value, 600)
     if field == 'quantity' and type(value) is int and 1 <= value <= 999:
         return value
     raise Denied('Review the retail order form')
@@ -767,7 +773,7 @@ def dispatch(store, principal, request):
         if operation == 'retail-reserve' and 'destination' in request:
             fields += ('destination',)
         return workflow_request(store, principal, request, fields, retail_value,
-                                ('retail-publish', 'retail-reserve', 'retail-transition', 'retail-fleet'))
+                                ('retail-publish', 'retail-reserve', 'retail-transition', 'retail-fleet', 'retail-quarantine'))
     if operation in FARM_FIELDS:
         return workflow_request(store,principal,request,FARM_FIELDS[operation],farm_value,
                                 ('farm-offer','farm-receive','farm-cancel'))
