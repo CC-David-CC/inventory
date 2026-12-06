@@ -18,17 +18,20 @@ REVOKE ALL ON webos_inventory.retail_return FROM PUBLIC;
 CREATE FUNCTION webos_inventory.retail_return_choices(l webos_inventory.retail_listing)
 RETURNS TABLE(route uuid,refund text,receipt jsonb,quantity numeric,revision bigint)
 LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
-    SELECT a.route,a.source_key,r.body,sum(-(x->>'qty')::numeric),a.revision
+    SELECT a.route,a.source_key,r.body||jsonb_build_object('refundOfNumber',original.body->'number'),
+        sum(-(x->>'qty')::numeric),a.revision
     FROM webos_inventory.till_route cfg
     JOIN webos_inventory.till_product i USING(route)
     JOIN webos_pos.stock_mapping m USING(route,sku)
     JOIN webos_pos.acceptance a USING(route)
     JOIN webos_exchange.revision_info f ON f.revision=a.revision
-    CROSS JOIN LATERAL webos_pos.receipt_rows(webos_pos.read_native(f.subject,f.id,f.ordinal)->'backup') r
+    CROSS JOIN LATERAL (SELECT webos_pos.read_native(f.subject,f.id,f.ordinal)->'backup' AS backup) source
+    CROSS JOIN LATERAL webos_pos.receipt_rows(source.backup) r
+    JOIN LATERAL webos_pos.receipt_rows(source.backup) original ON original.id=r.body->>'refundOf'
     CROSS JOIN LATERAL jsonb_array_elements(r.body->'lines') x
     WHERE (cfg.business,cfg.destination,i.product,i.sku)=(l.business,l.stock_project,l.product,l.sku)
         AND a.source_key='refund:'||r.id AND r.body->'restock'='false' AND x->>'productId'=m.product
-    GROUP BY a.route,a.source_key,r.body,a.revision
+    GROUP BY a.route,a.source_key,r.body,original.body,a.revision
 $$;
 
 CREATE FUNCTION webos_inventory.retail_quarantine_locations(l webos_inventory.retail_listing,doc jsonb) RETURNS SETOF jsonb
@@ -70,7 +73,7 @@ CREATE FUNCTION webos_inventory.retail_quarantine(listing_id uuid,register_route
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
 DECLARE who text:=webos_inventory.replenish_actor('replace'); l webos_inventory.retail_listing;
     f webos_files.current_app_project; r record; prior webos_inventory.retail_return;
-    doc jsonb; bin jsonb; p record; product jsonb; event jsonb; posted bigint;
+    doc jsonb; bin jsonb; stock_item record; revised jsonb; event jsonb; posted bigint;
     stamp timestamptz:=clock_timestamp(); at_ms bigint;
 BEGIN
     PERFORM pg_advisory_xact_lock(4831,0);
@@ -99,17 +102,18 @@ BEGIN
     doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
     SELECT v INTO bin FROM webos_inventory.retail_quarantine_locations(l,doc) v WHERE v->>'id'=location_id;
     IF NOT FOUND THEN RAISE EXCEPTION 'Select a location outside selling and staging stock' USING ERRCODE='22023'; END IF;
-    SELECT n,value INTO p FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY p(value,n)
-        WHERE (p.value->>'id',p.value->>'sku',p.value->>'unit')=(l.product,l.sku,'each')
-          AND p.value->'archived' IS DISTINCT FROM 'true' AND p.value->>'kit' IS DISTINCT FROM 'sell';
+    SELECT entry.n,entry.value INTO stock_item
+    FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY entry(value,n)
+    WHERE (entry.value->>'id',entry.value->>'sku',entry.value->>'unit')=(l.product,l.sku,'each')
+          AND entry.value->'archived' IS DISTINCT FROM 'true' AND entry.value->>'kit' IS DISTINCT FROM 'sell';
     IF NOT FOUND THEN RAISE EXCEPTION 'The refund item is no longer in this stockroom' USING ERRCODE='WF409'; END IF;
     at_ms:=floor(extract(epoch FROM stamp)*1000)::bigint;
-    product:=webos_inventory.apply_movement(p.value,location_id,r.quantity,at_ms);
+    revised:=webos_inventory.apply_movement(stock_item.value,location_id,r.quantity,at_ms);
     event:=jsonb_build_object('id',gen_random_uuid(),'at',at_ms,'kind','add','reason','return','productId',l.product,
-        'name',product->'name','unit','each','locationId',location_id,'locationName',bin->'name','delta',r.quantity,
-        'quantity',product->'quantity','note',concat('Quarantine · refund #',r.receipt->>'number',
+        'name',revised->'name','unit','each','locationId',location_id,'locationName',bin->'name','delta',r.quantity,
+        'quantity',revised->'quantity','note',concat('Quarantine · refund #',r.receipt->>'number',
             ' for sale #',r.receipt->>'refundOfNumber',' · ',details));
-    doc:=jsonb_set(doc,ARRAY['backup','data','products',(p.n-1)::text],product);
+    doc:=jsonb_set(doc,ARRAY['backup','data','products',(stock_item.n-1)::text],revised);
     doc:=jsonb_set(doc,'{backup,data,activity}',jsonb_build_array(event)||(doc#>'{backup,data,activity}'));
     posted:=webos_inventory.production_stock_edition(f,doc,who,stamp);
     INSERT INTO webos_inventory.retail_return(route,refund,product,listing,location,reason,actor,stock_revision)
