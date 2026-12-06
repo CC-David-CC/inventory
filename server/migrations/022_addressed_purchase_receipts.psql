@@ -51,9 +51,10 @@ BEGIN
 
         exact_revision:=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal);
         total:=0;
-        FOR entry IN SELECT e FROM webos_inventory.replenish_receiving_entries(current_data,purchase_row.id) e
-            WHERE NOT EXISTS(SELECT FROM webos_inventory.replenish_receiving_entries(previous,purchase_row.id) old
-                              WHERE old->>'id'=e->>'id')
+        FOR entry IN SELECT candidate.body
+            FROM webos_inventory.replenish_receiving_entries(current_data,purchase_row.id) AS candidate(body)
+            WHERE NOT EXISTS(SELECT FROM webos_inventory.replenish_receiving_entries(previous,purchase_row.id) AS recorded(body)
+                              WHERE recorded.body->>'id'=candidate.body->>'id')
         LOOP
             IF (entry->>'kind',entry->>'productId',entry->>'locationId',entry->>'unit',entry->>'note') IS DISTINCT FROM
                 ('add',purchase_row.forecast->>'product',purchase_row.forecast->>'location',purchase_row.forecast->>'unit',new_order->>'reference')
