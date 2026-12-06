@@ -34,6 +34,7 @@ export function mount(host) {
     const {installProductionBatches} = await import('./native/production-batches.mjs');
     const {installQualityRecalls} = await import('./native/quality-recalls.mjs');
     const {installWholesaleOrders} = await import('./native/wholesale-orders.mjs');
+    const {installRetailOrders} = await import('./native/retail-orders.mjs');
     const {installCountApprovals} = await import('./native/count-approvals.mjs');
     const {installBranchTransfers} = await import('./native/branch-transfers.mjs');
     const {installVanStock} = await import('./van-stock.mjs');
@@ -45,6 +46,7 @@ export function mount(host) {
       installProductionBatches(view,host,context,controller.signal);
       installQualityRecalls(view,host,context,controller.signal);
       installWholesaleOrders(view,host,context,controller.signal);
+      installRetailOrders(view,context,controller.signal);
       installCountApprovals(view,context,controller.signal);
       installBranchTransfers(view,context,controller.signal);
       installVanStock(view,context,controller.signal,false);

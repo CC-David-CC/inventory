@@ -32,6 +32,14 @@ REPLENISH_FIELDS = {
     'replenish-confirm': ('purchase','target','digest'),
 }
 
+RETAIL_FIELDS = {
+    'retail-list': (),
+    'retail-options': ('project', 'revision'),
+    'retail-publish': ('target', 'business', 'project', 'revision', 'product', 'location', 'staging'),
+    'retail-reserve': ('target', 'listing', 'channel', 'quantity'),
+    'retail-details': ('order',),
+}
+
 FARM_SOURCE = ('business','project','revision')
 FARM_FIELDS = {
     'farm-list': (),
@@ -295,6 +303,21 @@ def replenish_value(request, field):
     if field == 'note' and isinstance(value,str) and '\x00' not in value and 1 <= len(value.strip()) <= 600:
         return value.strip()
     raise Denied('Review the branch replenishment form')
+
+
+def retail_value(request, field):
+    value = request[field]
+    if field in ('target', 'business', 'project', 'revision', 'product', 'location'):
+        return replenish_value(request, field)
+    if field in ('listing', 'order'):
+        return UUID(identifier(value))
+    if field == 'staging' and isinstance(value, str) and '\x00' not in value and 1 <= len(value.encode()) <= 240:
+        return value
+    if field == 'channel' and value in ('pickup', 'shipping'):
+        return value
+    if field == 'quantity' and type(value) is int and 1 <= value <= 999:
+        return value
+    raise Denied('Review the retail order form')
 
 
 def farm_value(request, field):
@@ -731,6 +754,9 @@ def dispatch(store, principal, request):
     if operation in REPLENISH_FIELDS:
         return workflow_request(store,principal,request,REPLENISH_FIELDS[operation],replenish_value,
                                 ('replenish-send','replenish-confirm'))
+    if operation in RETAIL_FIELDS:
+        return workflow_request(store, principal, request, RETAIL_FIELDS[operation], retail_value,
+                                ('retail-publish', 'retail-reserve'))
     if operation in FARM_FIELDS:
         return workflow_request(store,principal,request,FARM_FIELDS[operation],farm_value,
                                 ('farm-offer','farm-receive','farm-cancel'))

@@ -1,0 +1,251 @@
+BEGIN;
+
+-- Apply after Point of Sale 009 so both channels account for outstanding
+-- card promises, accepted till postings and the same stockroom edition.
+CREATE TABLE webos_inventory.retail_listing (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL,
+    stock_project uuid NOT NULL,
+    owner_subject text NOT NULL REFERENCES webos_identity.subject,
+    stockroom uuid NOT NULL,
+    product text NOT NULL,
+    sku text NOT NULL,
+    source text NOT NULL,
+    staging text NOT NULL CHECK(staging<>source),
+    enabled boolean NOT NULL DEFAULT true,
+    FOREIGN KEY(business,stock_project) REFERENCES webos_teams.project(business,project),
+    FOREIGN KEY(owner_subject,stockroom) REFERENCES webos_files.item(subject,id),
+    UNIQUE(business,stock_project,product,source)
+);
+CREATE TABLE webos_inventory.retail_order (
+    id uuid PRIMARY KEY,
+    listing uuid NOT NULL REFERENCES webos_inventory.retail_listing,
+    customer text NOT NULL REFERENCES webos_identity.subject,
+    quantity integer NOT NULL CHECK(quantity BETWEEN 1 AND 999),
+    channel text NOT NULL CHECK(channel IN ('pickup','shipping')),
+    state text NOT NULL CHECK(state IN
+        ('unavailable','reserved','picked','staged','collected','dispatched','delivered','cancelled')),
+    item_snapshot jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    issue_revision bigint UNIQUE REFERENCES webos_exchange.file_revision
+);
+CREATE TABLE webos_inventory.retail_order_event (
+    order_id uuid NOT NULL REFERENCES webos_inventory.retail_order,
+    state text NOT NULL,
+    actor text NOT NULL REFERENCES webos_identity.subject,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    stock_revision bigint REFERENCES webos_exchange.file_revision,
+    PRIMARY KEY(order_id,state)
+);
+CREATE INDEX retail_order_open_listing ON webos_inventory.retail_order(listing)
+    WHERE state IN ('reserved','picked','staged');
+ALTER TABLE webos_inventory.retail_listing ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.retail_order ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_inventory.retail_order_event ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON webos_inventory.retail_listing,webos_inventory.retail_order,
+    webos_inventory.retail_order_event FROM PUBLIC;
+
+CREATE FUNCTION webos_inventory.retail_available(who text,item_id uuid,stock_doc jsonb,product_id text,shelf text)
+RETURNS numeric LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce((SELECT sum(s.quantity)/1000.0
+        FROM jsonb_array_elements(stock_doc#>'{backup,data,products}') p
+        CROSS JOIN LATERAL webos_inventory.stock_values(p) s
+        WHERE (p->>'id',s.location)=(product_id,shelf) AND p->>'archived' IS DISTINCT FROM 'true'
+            AND p->>'kit' IS DISTINCT FROM 'sell'),0)
+    - coalesce((SELECT sum(o.quantity) FROM webos_inventory.retail_order o
+        JOIN webos_inventory.retail_listing l ON l.id=o.listing
+        WHERE (l.owner_subject,l.stockroom,l.product)=(who,item_id,product_id)
+            AND o.state IN ('reserved','picked','staged')
+            AND CASE WHEN o.state='staged' THEN l.staging ELSE l.source END=shelf),0)
+    - coalesce((SELECT sum(w.unshipped)/1000.0 FROM webos_inventory.wholesale_balance w
+        WHERE (w.seller,w.stockroom,w.product,w.bin)=(who,item_id,product_id,shelf)
+            AND w.accepted_at IS NOT NULL AND w.released_at IS NULL),0)
+    - coalesce((SELECT sum(-l.quantity) FROM webos_pos.stock_line l
+        JOIN webos_pos.stock_event e ON e.id=l.event
+        JOIN webos_inventory.till_route cfg USING(route)
+        JOIN webos_inventory.till_product m USING(route,sku)
+        JOIN webos_teams.project p ON (p.business,p.project)=(cfg.business,cfg.destination)
+        WHERE (p.owner_subject,p.item,m.product,cfg.location)=(who,item_id,product_id,shelf)
+          AND l.quantity<0 AND NOT EXISTS(SELECT FROM webos_inventory.delivery d WHERE d.event=e.id)),0)
+    - coalesce((SELECT sum((line->>'qty')::numeric) FROM webos_pos.card_checkout a
+        JOIN webos_inventory.till_route cfg USING(route)
+        JOIN webos_teams.project p ON (p.business,p.project)=(cfg.business,cfg.destination)
+        CROSS JOIN LATERAL jsonb_array_elements(a.basket->'lines') line
+        JOIN webos_pos.stock_mapping m ON (m.route,m.product)=(a.route,line->>'productId')
+        JOIN webos_inventory.till_product i ON (i.route,i.sku)=(m.route,m.sku)
+        WHERE (p.owner_subject,p.item,i.product,cfg.location)=(who,item_id,product_id,shelf)
+          AND a.outcome IS NULL),0);
+$$;
+
+CREATE FUNCTION webos_inventory.retail_worker(l webos_inventory.retail_listing,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT webos_business.owns(l.business,who)
+        OR webos_business.allowed(l.business,l.stock_project,who,'work')
+        OR webos_business.allowed(l.business,l.business,who,'work');
+$$;
+
+CREATE FUNCTION webos_inventory.retail_access(wanted uuid,who text) RETURNS webos_inventory.retail_listing
+LANGUAGE plpgsql STABLE SET search_path=pg_catalog AS $$
+DECLARE l webos_inventory.retail_listing;
+BEGIN
+    SELECT * INTO l FROM webos_inventory.retail_listing WHERE id=wanted;
+    IF l.id IS NULL OR NOT (webos_inventory.retail_worker(l,who)
+        OR webos_inventory.wholesale_customer(l.business,who)) THEN
+        RAISE EXCEPTION 'Retail listing unavailable to this account' USING ERRCODE='42501';
+    END IF;
+    RETURN l;
+END
+$$;
+
+CREATE FUNCTION webos_inventory.retail_item(l webos_inventory.retail_listing,doc jsonb) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('product',p->>'id','sku',p->>'sku','name',p->>'name','price',p->'price',
+        'currency',doc#>>'{backup,data,settings,currency}','location',l.source)
+    FROM jsonb_array_elements(doc#>'{backup,data,products}') p
+    WHERE (p->>'id',p->>'sku')=(l.product,l.sku) AND p->>'unit'='each'
+        AND p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell';
+$$;
+
+CREATE FUNCTION webos_inventory.retail_publish(target uuid,team uuid,stock_id uuid,expected text,
+    product_id text,shelf text,staging_area text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace');
+    p webos_teams.project; f webos_files.current_app_project; doc jsonb; product jsonb; l webos_inventory.retail_listing;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    IF NOT webos_inventory.replenish_buyer(team,who) THEN
+        RAISE EXCEPTION 'The original stockroom manager must publish this listing' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO p FROM webos_teams.project
+        WHERE (business,owner_subject,item,kind)=(team,who,stock_id,'inventory');
+    IF NOT FOUND THEN RAISE EXCEPTION 'Select the original team stockroom' USING ERRCODE='42501'; END IF;
+    f:=webos_inventory.wholesale_source(who,team,stock_id,expected,'inventory/1-json-1');
+    doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+    SELECT value INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}')
+        WHERE value->>'id'=product_id AND value->>'unit'='each' AND value->'archived' IS DISTINCT FROM 'true'
+          AND value->>'kit' IS DISTINCT FROM 'sell' AND nullif(value->>'sku','') IS NOT NULL;
+    IF product IS NULL OR shelf=staging_area OR 2<>(SELECT count(*)
+        FROM jsonb_array_elements(doc#>'{backup,data,locations}') v WHERE v->>'id' IN (shelf,staging_area)) THEN
+        RAISE EXCEPTION 'Choose a stocked unit barcode, selling shelf and separate staging location' USING ERRCODE='22023';
+    END IF;
+    INSERT INTO webos_inventory.retail_listing
+        (id,business,stock_project,owner_subject,stockroom,product,sku,source,staging)
+    VALUES(target,team,p.project,who,stock_id,product_id,product->>'sku',shelf,staging_area)
+    ON CONFLICT(business,stock_project,product,source) DO NOTHING;
+    SELECT * INTO STRICT l FROM webos_inventory.retail_listing
+        WHERE (business,stock_project,product,source)=(team,p.project,product_id,shelf);
+    IF (l.sku,l.staging) IS DISTINCT FROM (product->>'sku',staging_area) THEN
+        RAISE EXCEPTION 'The original retail listing uses a different barcode or staging area' USING ERRCODE='WF409';
+    END IF;
+    RETURN jsonb_build_object('id',l.id,'item',webos_inventory.retail_item(l,doc));
+END
+$$;
+
+CREATE FUNCTION webos_inventory.retail_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); l webos_inventory.retail_listing; o webos_inventory.retail_order;
+BEGIN
+    SELECT * INTO o FROM webos_inventory.retail_order WHERE id=wanted;
+    l:=webos_inventory.retail_access(o.listing,who);
+    IF o.customer<>who AND NOT webos_inventory.retail_worker(l,who) THEN
+        RAISE EXCEPTION 'Retail order unavailable to this account' USING ERRCODE='42501';
+    END IF;
+    RETURN jsonb_build_object('id',o.id,'listing',l.id,'item',o.item_snapshot,'quantity',o.quantity,
+        'channel',o.channel,'state',o.state,'worker',webos_inventory.retail_worker(l,who),
+        'customer',o.customer=who,'events',(SELECT jsonb_agg(jsonb_build_object('state',e.state,'at',e.signed_at,
+            'stockRevision',r.id::text||'.'||r.ordinal) ORDER BY e.signed_at,e.state)
+            FROM webos_inventory.retail_order_event e
+            LEFT JOIN webos_exchange.revision_info r ON r.revision=e.stock_revision WHERE e.order_id=o.id));
+END
+$$;
+
+CREATE FUNCTION webos_inventory.retail_reserve(target uuid,listing_id uuid,channel_name text,units integer) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); l webos_inventory.retail_listing;
+    prior webos_inventory.retail_order; f webos_files.current_app_project; doc jsonb; item jsonb; outcome text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    l:=webos_inventory.retail_access(listing_id,who);
+    IF NOT webos_inventory.wholesale_customer(l.business,who) THEN
+        RAISE EXCEPTION 'This listing needs a signed customer account' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO prior FROM webos_inventory.retail_order WHERE id=target;
+    IF FOUND THEN
+        IF (prior.customer,prior.listing,prior.channel,prior.quantity) IS DISTINCT FROM (who,l.id,channel_name,units) THEN
+            RAISE EXCEPTION 'Order identity unavailable to this account' USING ERRCODE='42501';
+        END IF;
+        RETURN webos_inventory.retail_details(target);
+    END IF;
+    IF NOT l.enabled OR channel_name NOT IN ('pickup','shipping') OR units NOT BETWEEN 1 AND 999 THEN
+        RAISE EXCEPTION 'Choose a current listing and a whole quantity' USING ERRCODE='22023';
+    END IF;
+    f:=webos_inventory.wholesale_source(l.owner_subject,l.business,l.stockroom,NULL,'inventory/1-json-1');
+    doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+    item:=webos_inventory.retail_item(l,doc);
+    IF item IS NULL THEN RAISE EXCEPTION 'This product is no longer listed' USING ERRCODE='WF409'; END IF;
+    outcome:=CASE WHEN webos_inventory.retail_available(f.subject,f.id,doc,l.product,l.source)>=units
+        THEN 'reserved' ELSE 'unavailable' END;
+    INSERT INTO webos_inventory.retail_order(id,listing,customer,quantity,channel,state,item_snapshot)
+        VALUES(target,l.id,who,units,channel_name,outcome,item);
+    INSERT INTO webos_inventory.retail_order_event(order_id,state,actor) VALUES(target,outcome,who);
+    RETURN webos_inventory.retail_details(target);
+END
+$$;
+
+CREATE FUNCTION webos_inventory.retail_options(item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); p webos_teams.project; f webos_files.current_app_project; doc jsonb;
+BEGIN
+    SELECT * INTO p FROM webos_teams.project WHERE (owner_subject,item,kind)=(who,item_id,'inventory');
+    IF NOT FOUND OR NOT webos_inventory.replenish_buyer(p.business,who) THEN
+        RAISE EXCEPTION 'Choose the original team stockroom' USING ERRCODE='42501';
+    END IF;
+    f:=webos_inventory.wholesale_source(who,p.business,item_id,expected,'inventory/1-json-1');
+    doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+    RETURN jsonb_build_object('business',p.business,'products',(
+      SELECT coalesce(jsonb_agg(jsonb_build_object('id',r->>'id','name',r->>'name','sku',r->>'sku') ORDER BY r->>'name'),'[]')
+      FROM jsonb_array_elements(doc#>'{backup,data,products}') r
+      WHERE r->>'unit'='each' AND r->'archived' IS DISTINCT FROM 'true' AND r->>'kit' IS DISTINCT FROM 'sell'
+        AND nullif(r->>'sku','') IS NOT NULL),'locations',doc#>'{backup,data,locations}');
+END
+$$;
+
+CREATE FUNCTION webos_inventory.retail_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); l webos_inventory.retail_listing;
+    f webos_files.current_app_project; doc jsonb; item jsonb; orders jsonb; listings jsonb:='[]';
+BEGIN
+    FOR l IN SELECT t.* FROM webos_inventory.retail_listing t WHERE t.enabled AND (
+        webos_inventory.wholesale_customer(t.business,who) OR webos_inventory.retail_worker(t,who))
+        ORDER BY t.business,t.id LIMIT 200
+    LOOP
+        SELECT p.* INTO f FROM webos_files.current_app_project p
+            WHERE (p.subject,p.id,p.codec)=(l.owner_subject,l.stockroom,'inventory/1-json-1');
+        IF NOT FOUND THEN CONTINUE; END IF;
+        doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+        item:=webos_inventory.retail_item(l,doc);
+        IF item IS NULL THEN CONTINUE; END IF;
+        listings:=listings||jsonb_build_array(jsonb_build_object('id',l.id,'item',item,
+            'business',(SELECT b.name FROM webos_teams.business b WHERE b.id=l.business),
+            'available',greatest(0,webos_inventory.retail_available(f.subject,f.id,doc,l.product,l.source)),
+            'canReserve',webos_inventory.wholesale_customer(l.business,who)));
+    END LOOP;
+    SELECT coalesce(jsonb_agg(webos_inventory.retail_details(o.id) ORDER BY o.created_at DESC,o.id),'[]') INTO orders
+    FROM (SELECT o.* FROM webos_inventory.retail_order o JOIN webos_inventory.retail_listing t ON t.id=o.listing
+        WHERE (o.customer=who AND webos_inventory.wholesale_customer(t.business,who))
+            OR webos_inventory.retail_worker(t,who) ORDER BY o.created_at DESC,o.id LIMIT 200) o;
+    RETURN jsonb_build_object('listings',listings,'orders',orders);
+END
+$$;
+
+REVOKE ALL ON FUNCTION webos_inventory.retail_available(text,uuid,jsonb,text,text),
+    webos_inventory.retail_worker(webos_inventory.retail_listing,text),
+    webos_inventory.retail_access(uuid,text),webos_inventory.retail_item(webos_inventory.retail_listing,jsonb),
+    webos_inventory.retail_publish(uuid,uuid,uuid,text,text,text,text),
+    webos_inventory.retail_options(uuid,text),webos_inventory.retail_list(),webos_inventory.retail_details(uuid),
+    webos_inventory.retail_reserve(uuid,uuid,text,integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_inventory.retail_publish(uuid,uuid,uuid,text,text,text,text),
+    webos_inventory.retail_options(uuid,text),webos_inventory.retail_list(),
+    webos_inventory.retail_details(uuid),webos_inventory.retail_reserve(uuid,uuid,text,integer) TO :"files_role";
+
+COMMIT;
