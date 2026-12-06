@@ -96,9 +96,26 @@ export function installRetailOrders(studio, context, signal) {
       const history = node('ul');
       for (const event of order.events) {
         const time = new Date(event.at).toLocaleString();
-        history.append(node('li', states[event.state] + ' · ' + time));
+        history.append(node('li', [states[event.state], time, event.worker].filter(Boolean).join(' · ')));
       }
       content.append(history);
+      const transition = state => async () => show(await call('transition', {order: order.id, state}));
+      if (order.worker) {
+        if (order.state === 'reserved') {
+          if (order.locations?.source) content.append(node('p', 'Pick from ' + order.locations.source));
+          content.append(button('Mark picked', transition('picked')));
+        }
+        if (order.state === 'picked') {
+          if (order.locations?.staging) content.append(node('p', 'Stage at ' + order.locations.staging));
+          content.append(button('Mark staged', transition('staged')));
+        }
+        if (order.state === 'staged' && order.channel === 'pickup') {
+          content.append(button('Hand to customer', transition('collected')));
+        }
+      }
+      if ((order.customer || order.worker) && ['reserved', 'picked', 'staged'].includes(order.state)) {
+        content.append(button('Cancel order', transition('cancelled')));
+      }
     }
 
     function listingCard(listing) {

@@ -1,0 +1,187 @@
+BEGIN;
+
+ALTER TABLE webos_inventory.retail_order ADD COLUMN staged_lots jsonb NOT NULL DEFAULT '[]';
+
+-- Take the lots assigned to this order even when the staging location also
+-- holds units from an order with different expiry dates.
+CREATE FUNCTION webos_inventory.retail_take_staged(original jsonb,location_id text,units integer,lots jsonb,at_ms bigint)
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE revised jsonb; remaining jsonb;
+BEGIN
+    revised:=webos_inventory.apply_movement(original,location_id,-units,at_ms);
+    IF NOT (original->>'trackExpiry')::boolean THEN RETURN revised; END IF;
+    IF (SELECT coalesce(sum((v->>'qty')::numeric),0) FROM jsonb_array_elements(lots) v)<>units OR EXISTS(
+        SELECT FROM jsonb_array_elements(lots) v
+        LEFT JOIN LATERAL (SELECT (o->>'qty')::numeric qty
+          FROM jsonb_array_elements(original->'lots'->location_id) o WHERE o->>'date'=v->>'date') stored ON true
+        WHERE coalesce(stored.qty,0)<(v->>'qty')::numeric
+    ) THEN RAISE EXCEPTION 'The order’s staged lots are unavailable' USING ERRCODE='WF409'; END IF;
+    SELECT coalesce(jsonb_agg(jsonb_build_object('date',b.expiry,'qty',trim_scale(b.qty))
+        ORDER BY nullif(b.expiry,'') COLLATE "C") FILTER(WHERE b.qty>0),'[]') INTO remaining
+    FROM (
+        SELECT o->>'date' expiry,(o->>'qty')::numeric-coalesce((v->>'qty')::numeric,0) AS qty
+        FROM jsonb_array_elements(original->'lots'->location_id) o
+        LEFT JOIN jsonb_array_elements(lots) v ON v->>'date'=o->>'date'
+    ) b;
+    IF remaining<>'[]' THEN
+        revised:=jsonb_set(revised,ARRAY['lots',location_id],remaining);
+    END IF;
+    RETURN revised;
+END
+$$;
+
+CREATE FUNCTION webos_inventory.retail_transition(wanted uuid,action text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace');
+    o webos_inventory.retail_order; l webos_inventory.retail_listing; f webos_files.current_app_project;
+    stage_now boolean; restore boolean; collect boolean; changed_stock boolean;
+    source text; destination text; original jsonb; revised jsonb; lot_rows jsonb; product record;
+    doc jsonb; activity jsonb; stamp timestamptz:=clock_timestamp(); at_ms bigint; posted bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO o FROM webos_inventory.retail_order WHERE id=wanted;
+    l:=webos_inventory.retail_access(o.listing,who);
+    IF NOT webos_inventory.retail_worker(l,who) AND NOT (action='cancelled' AND o.customer=who) THEN
+        RAISE EXCEPTION 'This retail order action needs an assigned worker' USING ERRCODE='42501';
+    END IF;
+    IF EXISTS(SELECT FROM webos_inventory.retail_order_event e WHERE (e.order_id,e.state)=(wanted,action)) THEN
+        RETURN webos_inventory.retail_details(wanted);
+    END IF;
+    IF NOT coalesce(CASE action
+        WHEN 'picked' THEN o.state='reserved'
+        WHEN 'staged' THEN o.state='picked'
+        WHEN 'collected' THEN o.state='staged' AND o.channel='pickup'
+        WHEN 'cancelled' THEN o.state IN ('reserved','picked','staged')
+        ELSE false END,false) THEN
+        RAISE EXCEPTION 'This order is not ready for that action' USING ERRCODE='WF409';
+    END IF;
+
+    stage_now:=action='staged';
+    restore:=action='cancelled' AND o.state='staged';
+    collect:=action='collected';
+    changed_stock:=stage_now OR restore OR collect;
+    IF changed_stock THEN
+        f:=webos_inventory.wholesale_source(l.owner_subject,l.business,l.stockroom,NULL,'inventory/1-json-1');
+        doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+        SELECT p.value,p.n INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY p(value,n)
+        WHERE (p.value->>'id',p.value->>'sku',p.value->>'unit')=(l.product,l.sku,'each')
+            AND p.value->'archived' IS DISTINCT FROM 'true' AND p.value->>'kit' IS DISTINCT FROM 'sell';
+        IF NOT FOUND THEN RAISE EXCEPTION 'The reserved stock item is unavailable' USING ERRCODE='WF409'; END IF;
+        original:=product.value;
+        source:=CASE WHEN stage_now THEN l.source ELSE l.staging END;
+        destination:=CASE WHEN stage_now THEN l.staging WHEN restore THEN l.source END;
+        IF NOT EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,data,locations}') v WHERE v->>'id'=source)
+            OR (destination IS NOT NULL AND NOT EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,data,locations}') v
+                WHERE v->>'id'=destination)) THEN
+            RAISE EXCEPTION 'The order’s Inventory locations are unavailable' USING ERRCODE='WF409';
+        END IF;
+        at_ms:=floor(extract(epoch FROM stamp)*1000)::bigint;
+        IF stage_now THEN
+            lot_rows:=CASE WHEN (original->>'trackExpiry')::boolean
+                THEN webos_inventory.branch_transfer_take_lots(original,source,o.quantity) ELSE '[]' END;
+            revised:=webos_inventory.apply_movement(original,source,-o.quantity,at_ms);
+        ELSE
+            lot_rows:=o.staged_lots;
+            revised:=webos_inventory.retail_take_staged(original,source,o.quantity,lot_rows,at_ms);
+        END IF;
+        IF destination IS NOT NULL THEN
+            revised:=webos_inventory.apply_movement(revised,destination,o.quantity,at_ms);
+            IF (original->>'trackExpiry')::boolean THEN
+                revised:=jsonb_set(revised,ARRAY['lots',destination],
+                    webos_inventory.branch_transfer_put_lots(original,lot_rows,destination));
+            END IF;
+        END IF;
+        activity:=jsonb_build_object('id','retail-'||wanted||'-'||action,
+            'at',at_ms,'productId',l.product,'name',revised->'name','unit','each',
+            'quantity',revised->'quantity','locationId',source,
+            'locationName',(SELECT v->>'name' FROM jsonb_array_elements(doc#>'{backup,data,locations}') v WHERE v->>'id'=source),
+            'note','Retail order '||wanted);
+        IF destination IS NULL THEN
+            activity:=activity||jsonb_build_object('kind','remove','reason','sold','delta',-o.quantity);
+        ELSE
+            activity:=activity||jsonb_build_object('kind','move','transfer',true,'moved',o.quantity,
+                'toLocationId',destination,'toLocationName',(SELECT v->>'name'
+                    FROM jsonb_array_elements(doc#>'{backup,data,locations}') v WHERE v->>'id'=destination));
+            IF (original->>'trackExpiry')::boolean THEN
+                activity:=activity||jsonb_build_object('movedLots',lot_rows);
+            END IF;
+        END IF;
+        doc:=jsonb_set(doc,ARRAY['backup','data','products',(product.n-1)::text],revised);
+        doc:=jsonb_set(doc,'{backup,data,activity}',jsonb_build_array(activity)||(doc#>'{backup,data,activity}'));
+    END IF;
+
+    UPDATE webos_inventory.retail_order SET state=action,
+        staged_lots=CASE WHEN stage_now THEN lot_rows ELSE staged_lots END WHERE id=wanted;
+    IF changed_stock THEN
+        posted:=webos_inventory.production_stock_edition(f,doc,who,stamp);
+        IF collect THEN UPDATE webos_inventory.retail_order SET issue_revision=posted WHERE id=wanted; END IF;
+    END IF;
+    INSERT INTO webos_inventory.retail_order_event(order_id,state,actor,signed_at,stock_revision)
+        VALUES(wanted,action,who,stamp,posted);
+    RETURN webos_inventory.retail_details(wanted);
+END
+$$;
+
+CREATE OR REPLACE FUNCTION webos_inventory.retail_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); l webos_inventory.retail_listing; o webos_inventory.retail_order;
+    worker boolean; doc jsonb; positions jsonb;
+BEGIN
+    SELECT * INTO o FROM webos_inventory.retail_order WHERE id=wanted;
+    l:=webos_inventory.retail_access(o.listing,who);
+    worker:=webos_inventory.retail_worker(l,who);
+    IF o.customer<>who AND NOT worker THEN
+        RAISE EXCEPTION 'Retail order unavailable to this account' USING ERRCODE='42501';
+    END IF;
+    IF worker THEN
+        SELECT webos_inventory.read_native(f.subject,f.id,f.ordinal) INTO doc FROM webos_files.current_app_project f
+        WHERE (f.subject,f.id,f.codec)=(l.owner_subject,l.stockroom,'inventory/1-json-1');
+        SELECT jsonb_object_agg(CASE WHEN v->>'id'=l.source THEN 'source' ELSE 'staging' END,v->>'name')
+        INTO positions FROM jsonb_array_elements(doc#>'{backup,data,locations}') v WHERE v->>'id' IN (l.source,l.staging);
+    END IF;
+    RETURN jsonb_build_object('id',o.id,'listing',l.id,'item',o.item_snapshot,'quantity',o.quantity,
+        'channel',o.channel,'state',o.state,'worker',worker,'locations',positions,
+        'customer',o.customer=who,'events',(SELECT jsonb_agg(jsonb_build_object('state',e.state,'at',e.signed_at,
+            'worker',CASE WHEN worker THEN account.username END,'stockRevision',r.id::text||'.'||r.ordinal)
+            ORDER BY e.signed_at,e.state)
+            FROM webos_inventory.retail_order_event e
+            LEFT JOIN webos_identity.account account ON account.subject=e.actor
+            LEFT JOIN webos_exchange.revision_info r ON r.revision=e.stock_revision WHERE e.order_id=o.id));
+END
+$$;
+
+CREATE FUNCTION webos_inventory.retail_protect_stock() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE doc jsonb;
+BEGIN
+    IF NOT EXISTS(SELECT FROM webos_inventory.retail_order o JOIN webos_inventory.retail_listing l ON l.id=o.listing
+        WHERE (l.owner_subject,l.stockroom)=(NEW.subject,NEW.id) AND o.state IN ('reserved','picked','staged')) THEN
+        RETURN NEW;
+    END IF;
+    doc:=webos_inventory.read_native(NEW.subject,NEW.id,NEW.ordinal);
+    IF EXISTS(SELECT FROM (
+        SELECT l.product,l.sku,CASE WHEN o.state='staged' THEN l.staging ELSE l.source END AS bin,sum(o.quantity) AS held
+        FROM webos_inventory.retail_order o JOIN webos_inventory.retail_listing l ON l.id=o.listing
+        WHERE (l.owner_subject,l.stockroom)=(NEW.subject,NEW.id) AND o.state IN ('reserved','picked','staged')
+        GROUP BY 1,2,3
+    ) q LEFT JOIN LATERAL (
+        SELECT sum(s.quantity)/1000.0 AS on_hand
+        FROM jsonb_array_elements(doc#>'{backup,data,products}') p
+        CROSS JOIN LATERAL webos_inventory.stock_values(p) s
+        WHERE (p->>'id',p->>'sku',p->>'unit',s.location)=(q.product,q.sku,'each',q.bin)
+          AND p->'archived' IS DISTINCT FROM 'true' AND p->>'kit' IS DISTINCT FROM 'sell'
+    ) stock ON true WHERE coalesce(stock.on_hand,0)<q.held
+        OR NOT EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,data,locations}') v WHERE v->>'id'=q.bin)) THEN
+        RAISE EXCEPTION 'Keep reserved stock in its original or staging location' USING ERRCODE='WF409';
+    END IF;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER zzzz_inventory_retail_holds AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='inventory/1-json-1') EXECUTE FUNCTION webos_inventory.retail_protect_stock();
+
+REVOKE ALL ON FUNCTION webos_inventory.retail_take_staged(jsonb,text,integer,jsonb,bigint),
+    webos_inventory.retail_transition(uuid,text),webos_inventory.retail_protect_stock() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_inventory.retail_transition(uuid,text) TO :"files_role";
+
+COMMIT;

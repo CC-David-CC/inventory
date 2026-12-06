@@ -38,6 +38,7 @@ RETAIL_FIELDS = {
     'retail-publish': ('target', 'business', 'project', 'revision', 'product', 'location', 'staging'),
     'retail-reserve': ('target', 'listing', 'channel', 'quantity'),
     'retail-details': ('order',),
+    'retail-transition': ('order', 'state'),
 }
 
 FARM_SOURCE = ('business','project','revision')
@@ -314,6 +315,8 @@ def retail_value(request, field):
     if field == 'staging' and isinstance(value, str) and '\x00' not in value and 1 <= len(value.encode()) <= 240:
         return value
     if field == 'channel' and value in ('pickup', 'shipping'):
+        return value
+    if field == 'state' and value in ('picked', 'staged', 'collected', 'cancelled'):
         return value
     if field == 'quantity' and type(value) is int and 1 <= value <= 999:
         return value
@@ -756,7 +759,7 @@ def dispatch(store, principal, request):
                                 ('replenish-send','replenish-confirm'))
     if operation in RETAIL_FIELDS:
         return workflow_request(store, principal, request, RETAIL_FIELDS[operation], retail_value,
-                                ('retail-publish', 'retail-reserve'))
+                                ('retail-publish', 'retail-reserve', 'retail-transition'))
     if operation in FARM_FIELDS:
         return workflow_request(store,principal,request,FARM_FIELDS[operation],farm_value,
                                 ('farm-offer','farm-receive','farm-cancel'))
