@@ -9,7 +9,7 @@ const states = {
   collected: 'Collected', dispatched: 'Dispatched', delivered: 'Delivered', cancelled: 'Cancelled',
 };
 
-export function installRetailOrders(studio, context, signal) {
+export function installRetailOrders(studio, host, context, signal) {
   const title = 'Retail orders';
   const launch = node('button', title);
   launch.type = 'button';
@@ -93,6 +93,9 @@ export function installRetailOrders(studio, context, signal) {
         node('p', order.channel === 'pickup' ? 'Store pickup' : 'Shipping'),
         node('p', 'Order ' + order.id), node('p', 'Quantity ' + order.quantity),
         node('p', states[order.state]));
+      if (order.destination) content.append(node('p', 'Destination ' + order.destination));
+      if (order.fleet?.departure) content.append(node('p', 'Fleet departure signed'));
+      if (order.fleet?.delivery) content.append(node('p', 'Fleet delivery signed'));
       const history = node('ul');
       for (const event of order.events) {
         const time = new Date(event.at).toLocaleString();
@@ -109,13 +112,42 @@ export function installRetailOrders(studio, context, signal) {
           if (order.locations?.staging) content.append(node('p', 'Stage at ' + order.locations.staging));
           content.append(button('Mark staged', transition('staged')));
         }
-        if (order.state === 'staged' && order.channel === 'pickup') {
-          content.append(button('Hand to customer', transition('collected')));
+        if (order.state === 'staged') {
+          content.append(order.channel === 'pickup'
+            ? button('Hand to customer', transition('collected'))
+            : button('Dispatch shipment', transition('dispatched')));
+        }
+        if (order.state === 'dispatched') {
+          const event = order.fleet?.departure ? 'delivered' : 'departed';
+          content.append(button('Open Fleet', () => {
+            dialog.close();
+            host.desktop.launch('fleet');
+          }), button(event === 'departed' ? 'Link Fleet departure' : 'Link Fleet delivery', () => fleet(order, event)));
         }
       }
       if ((order.customer || order.worker) && ['reserved', 'picked', 'staged'].includes(order.state)) {
         content.append(button('Cancel order', transition('cancelled')));
       }
+    }
+
+    async function fleet(order, event) {
+      const projects = [];
+      let after = null;
+      do {
+        const result = await context.files.request('project-list', {resource: 'fleet', after});
+        projects.push(...result.projects);
+        after = result.next;
+      } while (after && dialog.open && context.valid());
+      const project = choices('Signed Fleet project', projects.map(row => ({id: row.id, name: row.title})));
+      content.replaceChildren(button('Back to order', () => show(order)), node('h3', 'Retail order ' + order.id));
+      if (!projects.length) {
+        content.append(node('p', 'Save the Fleet project with this order’s stop and destination.'));
+        return;
+      }
+      content.append(project, button('Attach signed Fleet event', async () => {
+        const source = projects.find(row => row.id === project.value);
+        await show(await call('fleet', {order: order.id, event, project: source.id, revision: source.acceptedRevision}));
+      }));
     }
 
     function listingCard(listing) {
@@ -131,6 +163,11 @@ export function installRetailOrders(studio, context, signal) {
         quantity.max = String(Math.min(999, listing.available));
         quantity.value = '1';
         quantity.setAttribute('aria-label', 'Order quantity');
+        const destination = node('input');
+        destination.type = 'text';
+        destination.maxLength = 240;
+        destination.placeholder = 'Shipping destination';
+        destination.setAttribute('aria-label', 'Shipping destination');
         const targets = {};
         const reserve = async channel => {
           if (!quantity.checkValidity()) {
@@ -138,13 +175,19 @@ export function installRetailOrders(studio, context, signal) {
             return;
           }
           const units = Number(quantity.value);
-          const key = channel + ':' + units;
+          const address = destination.value.trim();
+          if (channel === 'shipping' && !address) {
+            status.textContent = 'Enter a shipping destination.';
+            destination.focus();
+            return;
+          }
+          const key = JSON.stringify([channel, units, channel === 'shipping' ? address : null]);
           targets[key] ??= crypto.randomUUID();
           await show(await call('reserve', {target: targets[key], listing: listing.id,
-            channel, quantity: units}));
+            channel, quantity: units, ...(channel === 'shipping' ? {destination: address} : {})}));
         };
         article.append(quantity, button('Reserve for pickup', () => reserve('pickup')),
-          button('Reserve for shipping', () => reserve('shipping')));
+          destination, button('Reserve for shipping', () => reserve('shipping')));
       }
       return article;
     }

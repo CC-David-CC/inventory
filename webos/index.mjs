@@ -46,7 +46,7 @@ export function mount(host) {
       installProductionBatches(view,host,context,controller.signal);
       installQualityRecalls(view,host,context,controller.signal);
       installWholesaleOrders(view,host,context,controller.signal);
-      installRetailOrders(view,context,controller.signal);
+      installRetailOrders(view,host,context,controller.signal);
       installCountApprovals(view,context,controller.signal);
       installBranchTransfers(view,context,controller.signal);
       installVanStock(view,context,controller.signal,false);

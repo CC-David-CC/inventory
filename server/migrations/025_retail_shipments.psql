@@ -1,0 +1,249 @@
+BEGIN;
+
+ALTER TABLE webos_inventory.retail_order
+    ADD COLUMN ship_to text,
+    ADD COLUMN fleet_project uuid,
+    ADD COLUMN fleet_depot text,
+    ADD COLUMN fleet_stop text[],
+    ADD COLUMN fleet_departure bigint REFERENCES webos_exchange.file_revision,
+    ADD COLUMN fleet_delivery bigint REFERENCES webos_exchange.file_revision,
+    ADD COLUMN fleet_departed_at timestamptz,
+    ADD UNIQUE (fleet_project,fleet_depot,fleet_stop);
+
+CREATE FUNCTION webos_inventory.retail_reserve(target uuid,listing_id uuid,channel_name text,units integer,shipping_address text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace'); l webos_inventory.retail_listing;
+    prior webos_inventory.retail_order; f webos_files.current_app_project; doc jsonb; item jsonb; outcome text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    l:=webos_inventory.retail_access(listing_id,who);
+    IF channel_name='shipping' THEN
+        shipping_address:=nullif(btrim(shipping_address),'');
+        IF shipping_address IS NULL OR length(shipping_address)>240 THEN
+            RAISE EXCEPTION 'Enter a delivery destination' USING ERRCODE='22023';
+        END IF;
+    ELSIF shipping_address IS NOT NULL THEN
+        RAISE EXCEPTION 'Choose store pickup or a delivery destination' USING ERRCODE='22023';
+    END IF;
+    IF NOT webos_inventory.wholesale_customer(l.business,who) THEN
+        RAISE EXCEPTION 'This listing needs a signed customer account' USING ERRCODE='42501';
+    END IF;
+    SELECT * INTO prior FROM webos_inventory.retail_order WHERE id=target;
+    IF FOUND THEN
+        IF (prior.customer,prior.listing,prior.channel,prior.quantity,prior.ship_to)
+           IS DISTINCT FROM (who,l.id,channel_name,units,shipping_address) THEN
+            RAISE EXCEPTION 'Order identity unavailable to this account' USING ERRCODE='42501';
+        END IF;
+        RETURN webos_inventory.retail_details(target);
+    END IF;
+    IF NOT l.enabled OR channel_name NOT IN ('pickup','shipping') OR units NOT BETWEEN 1 AND 999 THEN
+        RAISE EXCEPTION 'Choose a current listing and a whole quantity' USING ERRCODE='22023';
+    END IF;
+    f:=webos_inventory.wholesale_source(l.owner_subject,l.business,l.stockroom,NULL,'inventory/1-json-1');
+    doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+    item:=webos_inventory.retail_item(l,doc);
+    IF item IS NULL THEN RAISE EXCEPTION 'This product is no longer listed' USING ERRCODE='WF409'; END IF;
+    outcome:=CASE WHEN webos_inventory.retail_available(f.subject,f.id,doc,l.product,l.source)>=units
+        THEN 'reserved' ELSE 'unavailable' END;
+    INSERT INTO webos_inventory.retail_order(id,listing,customer,quantity,channel,state,item_snapshot,ship_to)
+        VALUES(target,l.id,who,units,channel_name,outcome,item,shipping_address);
+    INSERT INTO webos_inventory.retail_order_event(order_id,state,actor) VALUES(target,outcome,who);
+    RETURN webos_inventory.retail_details(target);
+END
+$$;
+
+CREATE OR REPLACE FUNCTION webos_inventory.retail_reserve(target uuid,listing_id uuid,channel_name text,units integer)
+RETURNS jsonb LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT webos_inventory.retail_reserve(target,listing_id,channel_name,units,NULL);
+$$;
+
+CREATE OR REPLACE FUNCTION webos_inventory.retail_transition(wanted uuid,action text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace');
+    o webos_inventory.retail_order; l webos_inventory.retail_listing; f webos_files.current_app_project;
+    stage_now boolean; restore boolean; issue boolean; changed_stock boolean;
+    source text; destination text; original jsonb; revised jsonb; lot_rows jsonb; product record;
+    doc jsonb; activity jsonb; stamp timestamptz:=clock_timestamp(); at_ms bigint; posted bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO o FROM webos_inventory.retail_order WHERE id=wanted;
+    l:=webos_inventory.retail_access(o.listing,who);
+    IF NOT webos_inventory.retail_worker(l,who) AND NOT (action='cancelled' AND o.customer=who) THEN
+        RAISE EXCEPTION 'This retail order action needs an assigned worker' USING ERRCODE='42501';
+    END IF;
+    IF EXISTS(SELECT FROM webos_inventory.retail_order_event e WHERE (e.order_id,e.state)=(wanted,action)) THEN
+        RETURN webos_inventory.retail_details(wanted);
+    END IF;
+    IF NOT coalesce(CASE action
+        WHEN 'picked' THEN o.state='reserved'
+        WHEN 'staged' THEN o.state='picked'
+        WHEN 'collected' THEN o.state='staged' AND o.channel='pickup'
+        WHEN 'dispatched' THEN o.state='staged' AND o.channel='shipping' AND o.ship_to IS NOT NULL
+        WHEN 'cancelled' THEN o.state IN ('reserved','picked','staged')
+        ELSE false END,false) THEN
+        RAISE EXCEPTION 'This order is not ready for that action' USING ERRCODE='WF409';
+    END IF;
+
+    stage_now:=action='staged';
+    restore:=action='cancelled' AND o.state='staged';
+    issue:=action IN ('collected','dispatched');
+    changed_stock:=stage_now OR restore OR issue;
+    IF changed_stock THEN
+        f:=webos_inventory.wholesale_source(l.owner_subject,l.business,l.stockroom,NULL,'inventory/1-json-1');
+        doc:=webos_inventory.read_native(f.subject,f.id,f.ordinal);
+        SELECT p.value,p.n INTO product FROM jsonb_array_elements(doc#>'{backup,data,products}') WITH ORDINALITY p(value,n)
+        WHERE (p.value->>'id',p.value->>'sku',p.value->>'unit')=(l.product,l.sku,'each')
+            AND p.value->'archived' IS DISTINCT FROM 'true' AND p.value->>'kit' IS DISTINCT FROM 'sell';
+        IF NOT FOUND THEN RAISE EXCEPTION 'The reserved stock item is unavailable' USING ERRCODE='WF409'; END IF;
+        original:=product.value;
+        source:=CASE WHEN stage_now THEN l.source ELSE l.staging END;
+        destination:=CASE WHEN stage_now THEN l.staging WHEN restore THEN l.source END;
+        IF NOT EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,data,locations}') v WHERE v->>'id'=source)
+            OR (destination IS NOT NULL AND NOT EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,data,locations}') v
+                WHERE v->>'id'=destination)) THEN
+            RAISE EXCEPTION 'The order’s Inventory locations are unavailable' USING ERRCODE='WF409';
+        END IF;
+        at_ms:=floor(extract(epoch FROM stamp)*1000)::bigint;
+        IF stage_now THEN
+            lot_rows:=CASE WHEN (original->>'trackExpiry')::boolean
+                THEN webos_inventory.branch_transfer_take_lots(original,source,o.quantity) ELSE '[]' END;
+            revised:=webos_inventory.apply_movement(original,source,-o.quantity,at_ms);
+        ELSE
+            lot_rows:=o.staged_lots;
+            revised:=webos_inventory.retail_take_staged(original,source,o.quantity,lot_rows,at_ms);
+        END IF;
+        IF destination IS NOT NULL THEN
+            revised:=webos_inventory.apply_movement(revised,destination,o.quantity,at_ms);
+            IF (original->>'trackExpiry')::boolean THEN
+                revised:=jsonb_set(revised,ARRAY['lots',destination],
+                    webos_inventory.branch_transfer_put_lots(original,lot_rows,destination));
+            END IF;
+        END IF;
+        activity:=jsonb_build_object('id','retail-'||wanted||'-'||action,
+            'at',at_ms,'productId',l.product,'name',revised->'name','unit','each',
+            'quantity',revised->'quantity','locationId',source,
+            'locationName',(SELECT v->>'name' FROM jsonb_array_elements(doc#>'{backup,data,locations}') v WHERE v->>'id'=source),
+            'note','Retail order '||wanted);
+        IF destination IS NULL THEN
+            activity:=activity||jsonb_build_object('kind','remove','reason','sold','delta',-o.quantity);
+        ELSE
+            activity:=activity||jsonb_build_object('kind','move','transfer',true,'moved',o.quantity,
+                'toLocationId',destination,'toLocationName',(SELECT v->>'name'
+                    FROM jsonb_array_elements(doc#>'{backup,data,locations}') v WHERE v->>'id'=destination));
+            IF (original->>'trackExpiry')::boolean THEN
+                activity:=activity||jsonb_build_object('movedLots',lot_rows);
+            END IF;
+        END IF;
+        doc:=jsonb_set(doc,ARRAY['backup','data','products',(product.n-1)::text],revised);
+        doc:=jsonb_set(doc,'{backup,data,activity}',jsonb_build_array(activity)||(doc#>'{backup,data,activity}'));
+    END IF;
+
+    UPDATE webos_inventory.retail_order SET state=action,
+        staged_lots=CASE WHEN stage_now THEN lot_rows ELSE staged_lots END WHERE id=wanted;
+    IF changed_stock THEN
+        posted:=webos_inventory.production_stock_edition(f,doc,who,stamp);
+        IF issue THEN UPDATE webos_inventory.retail_order SET issue_revision=posted WHERE id=wanted; END IF;
+    END IF;
+    INSERT INTO webos_inventory.retail_order_event(order_id,state,actor,signed_at,stock_revision)
+        VALUES(wanted,action,who,stamp,posted);
+    RETURN webos_inventory.retail_details(wanted);
+END
+$$;
+
+CREATE OR REPLACE FUNCTION webos_inventory.retail_details(wanted uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); l webos_inventory.retail_listing; o webos_inventory.retail_order;
+    worker boolean; doc jsonb; positions jsonb;
+BEGIN
+    SELECT * INTO o FROM webos_inventory.retail_order WHERE id=wanted;
+    l:=webos_inventory.retail_access(o.listing,who);
+    worker:=webos_inventory.retail_worker(l,who);
+    IF o.customer<>who AND NOT worker THEN
+        RAISE EXCEPTION 'Retail order unavailable to this account' USING ERRCODE='42501';
+    END IF;
+    IF worker THEN
+        SELECT webos_inventory.read_native(f.subject,f.id,f.ordinal) INTO doc FROM webos_files.current_app_project f
+        WHERE (f.subject,f.id,f.codec)=(l.owner_subject,l.stockroom,'inventory/1-json-1');
+        SELECT jsonb_object_agg(CASE WHEN v->>'id'=l.source THEN 'source' ELSE 'staging' END,v->>'name')
+        INTO positions FROM jsonb_array_elements(doc#>'{backup,data,locations}') v WHERE v->>'id' IN (l.source,l.staging);
+    END IF;
+    RETURN jsonb_build_object('id',o.id,'listing',l.id,'item',o.item_snapshot,'quantity',o.quantity,
+        'channel',o.channel,'state',o.state,'worker',worker,'locations',positions,
+        'customer',o.customer=who,'destination',o.ship_to,'fleet',jsonb_build_object(
+            'departure',(SELECT token FROM webos_exchange.revision_info WHERE revision=o.fleet_departure),
+            'delivery',(SELECT token FROM webos_exchange.revision_info WHERE revision=o.fleet_delivery)),'events',(SELECT jsonb_agg(jsonb_build_object('state',e.state,'at',e.signed_at,
+            'worker',CASE WHEN worker THEN account.username END,'stockRevision',r.id::text||'.'||r.ordinal)
+            ORDER BY e.signed_at,e.state)
+            FROM webos_inventory.retail_order_event e
+            LEFT JOIN webos_identity.account account ON account.subject=e.actor
+            LEFT JOIN webos_exchange.revision_info r ON r.revision=e.stock_revision WHERE e.order_id=o.id));
+END
+$$;
+
+CREATE FUNCTION webos_inventory.retail_fleet(wanted uuid,action text,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('replace');
+    o webos_inventory.retail_order; l webos_inventory.retail_listing; f webos_files.current_app_project;
+    proof record; pinned bigint; prior bigint; dispatched_at timestamptz;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    SELECT * INTO o FROM webos_inventory.retail_order WHERE id=wanted;
+    l:=webos_inventory.retail_access(o.listing,who);
+    IF NOT webos_inventory.retail_worker(l,who) THEN
+        RAISE EXCEPTION 'The shipment needs an assigned worker' USING ERRCODE='42501';
+    END IF;
+    IF action IS NULL OR action NOT IN ('departed','delivered') THEN
+        RAISE EXCEPTION 'Choose a Fleet event' USING ERRCODE='22023';
+    END IF;
+    SELECT signed_at INTO dispatched_at FROM webos_inventory.retail_order_event
+        WHERE (order_id,state)=(wanted,'dispatched');
+    IF o.channel<>'shipping' OR dispatched_at IS NULL OR (action='delivered' AND o.fleet_departure IS NULL) THEN
+        RAISE EXCEPTION 'Record the stock dispatch and the original Fleet departure first' USING ERRCODE='WF409';
+    END IF;
+    prior:=CASE WHEN action='departed' THEN o.fleet_departure ELSE o.fleet_delivery END;
+    IF prior IS NOT NULL THEN
+        IF o.fleet_project IS DISTINCT FROM project_id
+            OR (SELECT token FROM webos_exchange.revision_info WHERE revision=prior) IS DISTINCT FROM expected THEN
+            RAISE EXCEPTION 'This shipment already links its signed Fleet event' USING ERRCODE='WF409';
+        END IF;
+        RETURN webos_inventory.retail_details(wanted);
+    END IF;
+
+    f:=webos_inventory.wholesale_source(who,l.business,project_id,expected,'fleet/1-json-1');
+    BEGIN
+        SELECT DISTINCT ON (d.depot,d.identity) d.depot,d.identity,(e.attributes->>'at')::timestamptz AS occurred
+        INTO STRICT proof
+        FROM webos_fleet.fact_delivery_stop d JOIN webos_fleet.fact_delivery_event e
+            ON (e.home,e.item,e.depot,e.identity[1:4])=(d.home,d.item,d.depot,d.identity)
+        JOIN webos_files.revision r ON (r.subject,r.id,r.ordinal)=(e.home,e.item,e.since) AND r.actor=who
+        WHERE (d.home,d.item,d.attributes->>'orderRef',d.attributes->>'destination')
+            =(who,f.id,'Retail order '||wanted,o.ship_to)
+          AND d.since<=f.ordinal AND (d.until IS NULL OR f.ordinal<d.until)
+          AND e.since<=f.ordinal AND (e.until IS NULL OR f.ordinal<e.until)
+          AND e.attributes->>'kind'=action AND r.accepted_at>=dispatched_at
+          AND (e.attributes->>'at')::timestamptz>=date_trunc('milliseconds',dispatched_at)
+          AND (e.attributes->>'at')::timestamptz<=r.accepted_at+interval '2 minutes'
+          AND (action='departed' OR ((f.id,d.depot,d.identity)=(o.fleet_project,o.fleet_depot,o.fleet_stop)
+            AND (e.attributes->>'at')::timestamptz>o.fleet_departed_at))
+        ORDER BY d.depot,d.identity,occurred;
+    EXCEPTION WHEN no_data_found OR too_many_rows THEN
+        RAISE EXCEPTION 'Save one signed Fleet stop for this order and its destination' USING ERRCODE='WF409';
+    END;
+    pinned:=webos_exchange.reference(f.subject,f.id,f.ordinal);
+    IF action='departed' THEN
+        UPDATE webos_inventory.retail_order SET fleet_project=f.id,fleet_depot=proof.depot,fleet_stop=proof.identity,
+            fleet_departure=pinned,fleet_departed_at=proof.occurred WHERE id=wanted;
+    ELSE
+        UPDATE webos_inventory.retail_order SET state='delivered',fleet_delivery=pinned WHERE id=wanted;
+        INSERT INTO webos_inventory.retail_order_event(order_id,state,actor) VALUES(wanted,'delivered',who);
+    END IF;
+    RETURN webos_inventory.retail_details(wanted);
+END
+$$;
+
+REVOKE ALL ON FUNCTION webos_inventory.retail_reserve(uuid,uuid,text,integer,text),
+    webos_inventory.retail_fleet(uuid,text,uuid,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_inventory.retail_reserve(uuid,uuid,text,integer,text),
+    webos_inventory.retail_fleet(uuid,text,uuid,text) TO :"files_role";
+
+COMMIT;

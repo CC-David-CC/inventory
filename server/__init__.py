@@ -39,6 +39,7 @@ RETAIL_FIELDS = {
     'retail-reserve': ('target', 'listing', 'channel', 'quantity'),
     'retail-details': ('order',),
     'retail-transition': ('order', 'state'),
+    'retail-fleet': ('order', 'event', 'project', 'revision'),
 }
 
 FARM_SOURCE = ('business','project','revision')
@@ -316,8 +317,12 @@ def retail_value(request, field):
         return value
     if field == 'channel' and value in ('pickup', 'shipping'):
         return value
-    if field == 'state' and value in ('picked', 'staged', 'collected', 'cancelled'):
+    if field == 'state' and value in ('picked', 'staged', 'collected', 'dispatched', 'cancelled'):
         return value
+    if field == 'event' and value in ('departed', 'delivered'):
+        return value
+    if field == 'destination':
+        return regional_text(value, 240)
     if field == 'quantity' and type(value) is int and 1 <= value <= 999:
         return value
     raise Denied('Review the retail order form')
@@ -758,8 +763,11 @@ def dispatch(store, principal, request):
         return workflow_request(store,principal,request,REPLENISH_FIELDS[operation],replenish_value,
                                 ('replenish-send','replenish-confirm'))
     if operation in RETAIL_FIELDS:
-        return workflow_request(store, principal, request, RETAIL_FIELDS[operation], retail_value,
-                                ('retail-publish', 'retail-reserve', 'retail-transition'))
+        fields = RETAIL_FIELDS[operation]
+        if operation == 'retail-reserve' and 'destination' in request:
+            fields += ('destination',)
+        return workflow_request(store, principal, request, fields, retail_value,
+                                ('retail-publish', 'retail-reserve', 'retail-transition', 'retail-fleet'))
     if operation in FARM_FIELDS:
         return workflow_request(store,principal,request,FARM_FIELDS[operation],farm_value,
                                 ('farm-offer','farm-receive','farm-cancel'))
