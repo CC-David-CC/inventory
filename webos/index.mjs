@@ -15,6 +15,11 @@ export function mount(host) {
   view.ready.then(async () => {
     const context = await host.storage.workspaceFileContext();
     if (!context.valid() || controller.signal.aborted) return;
+    const target = host.w.recordContext;
+    if (target?.stockroom) {
+      const {openIndoorStockroom} = await import('./indoor-stockroom.mjs');
+      void openIndoorStockroom(view,context,controller.signal,target);
+    }
     const {installConsignments} = await import('./consignments.mjs');
     installConsignments(view,context,controller.signal,manifest.id);
     const {installMarketTrades} = await import('./market-trades.mjs');

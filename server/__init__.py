@@ -763,6 +763,16 @@ def dispatch(store, principal, request):
     operation = request.get('operation')
     if not isinstance(operation,str):
         raise Denied('Unknown Inventory command')
+    if operation == 'indoor-stockroom':
+        exact(request, ('resource', 'operation', 'business', 'stockroom', 'locations'))
+        names = request['locations']
+        if not isinstance(names, list) or not 1 <= len(names) <= 20 or any(
+            not isinstance(name, str) or not name or len(name) > 128 or '\x00' in name for name in names
+        ):
+            raise Denied('Choose saved Inventory locations')
+        with store.tree(principal) as db:
+            return db.execute('SELECT webos_inventory.indoor_stockroom(%s,%s,%s::text[])',
+                (identifier(request['business']), identifier(request['stockroom']), names)).fetchone()[0]
     if operation in PROJECT_FIELDS:
         return project_request(store,principal,request)
     if operation in REPLENISH_FIELDS:

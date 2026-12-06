@@ -1,0 +1,54 @@
+BEGIN;
+
+CREATE FUNCTION webos_inventory.indoor_access(team uuid,stockroom uuid,who text) RETURNS boolean
+LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
+    SELECT EXISTS (
+        SELECT FROM webos_teams.project p
+        JOIN webos_teams.member owner ON (owner.business,owner.subject,owner.role)=(p.business,p.owner_subject,'manager')
+        JOIN webos_teams.member member ON (member.business,member.subject)=(p.business,who)
+        JOIN webos_files.current_app_project f ON (f.subject,f.id,f.codec)=(p.owner_subject,p.item,'inventory/1-json-1')
+        JOIN webos_files.home h ON h.subject=p.owner_subject AND h.enabled AND h.state='ready'
+        JOIN webos_files.home_permission hp ON (hp.subject,hp.operation,hp.allowed)=(h.subject,'read',true)
+        WHERE (p.business,p.project,p.kind)=(team,stockroom,'inventory')
+          AND webos_teams.available_to(p.owner_subject) AND webos_files.app_available_to('inventory',p.owner_subject)
+          AND (who=p.owner_subject OR EXISTS(SELECT FROM webos_teams.project_grant g
+              WHERE (g.business,g.project,g.subject,g.command)=(team,stockroom,who,'inventory.read-project')))
+    )
+$$;
+
+CREATE FUNCTION webos_inventory.indoor_stockroom(team uuid,stockroom uuid,names text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_teams.document_actor('inventory','read'); source webos_files.current_app_project; data jsonb; places jsonb;
+BEGIN
+    IF NOT webos_inventory.indoor_access(team,stockroom,who) THEN
+        RAISE EXCEPTION 'Stockroom access required' USING ERRCODE='42501';
+    END IF;
+    IF coalesce(cardinality(names),0) NOT BETWEEN 1 AND 20 OR cardinality(names) <>
+        (SELECT count(DISTINCT n) FROM unnest(names) n) THEN
+        RAISE EXCEPTION 'Choose distinct Inventory locations' USING ERRCODE='22023';
+    END IF;
+    SELECT f.* INTO STRICT source FROM webos_teams.project p JOIN webos_files.current_app_project f
+        ON (f.subject,f.id,f.codec)=(p.owner_subject,p.item,'inventory/1-json-1')
+    WHERE (p.business,p.project)=(team,stockroom);
+    data:=webos_inventory.read_native(source.subject,source.id,source.ordinal)#>'{backup,data}';
+    SELECT jsonb_agg(jsonb_build_object('id',l->>'id','name',l->>'name','note',l->>'note') ORDER BY n) INTO places
+    FROM unnest(names) WITH ORDINALITY k(id,n) JOIN LATERAL jsonb_array_elements(data->'locations') l ON l->>'id'=k.id;
+    IF coalesce(jsonb_array_length(places),0)<>cardinality(names) THEN
+        RAISE EXCEPTION 'A location is missing from the saved stockroom' USING ERRCODE='WF409';
+    END IF;
+    RETURN jsonb_build_object('project',source.id,'revision',source.id::text||'.'||source.ordinal,'title',source.title,
+        'locations',places,'products',(
+        SELECT coalesce(jsonb_agg(jsonb_build_object('id',p->>'id','name',p->>'name','sku',p->>'sku',
+            'barcode',p->>'barcode','unit',p->>'unit','stock',(
+            SELECT jsonb_object_agg(n,coalesce(p->'stock'->n,'0')) FROM unnest(names) n))
+            ORDER BY p->>'name',p->>'id'),'[]')
+        FROM jsonb_array_elements(data->'products') p
+        WHERE p->'archived' IS DISTINCT FROM 'true' AND EXISTS(
+            SELECT FROM unnest(names) n WHERE p->'stock'?n OR p->'min'?n OR p->'max'?n)));
+END
+$$;
+
+REVOKE ALL ON FUNCTION webos_inventory.indoor_access(uuid,uuid,text),webos_inventory.indoor_stockroom(uuid,uuid,text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_inventory.indoor_stockroom(uuid,uuid,text[]) TO :"files_role";
+
+COMMIT;
