@@ -1,0 +1,107 @@
+BEGIN;
+
+CREATE TABLE webos_inventory.replenishment_receipt (
+    purchase uuid NOT NULL REFERENCES webos_inventory.replenishment_confirmation(purchase),
+    activity text NOT NULL CHECK(activity ~ '^[A-Za-z0-9_-]{1,128}$'),
+    edition bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    receiver text NOT NULL REFERENCES webos_identity.subject,
+    accepted_at timestamptz NOT NULL,
+    quantity numeric NOT NULL CHECK(quantity>0 AND quantity=round(quantity,3)),
+    PRIMARY KEY(purchase,activity)
+);
+ALTER TABLE webos_inventory.replenishment_receipt ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_inventory.replenish_receiving_entries(data jsonb,purchase_id uuid) RETURNS SETOF jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT entry FROM jsonb_array_elements(data->'activity') entry WHERE entry->>'purchaseOrder'=purchase_id::text
+    UNION ALL
+    SELECT entry FROM jsonb_each(CASE WHEN jsonb_typeof(data->'archives')='object' THEN data->'archives' ELSE '{}' END) archived
+    CROSS JOIN LATERAL jsonb_array_elements(archived.value) entry WHERE entry->>'purchaseOrder'=purchase_id::text
+$$;
+
+CREATE FUNCTION webos_inventory.replenish_record_receipts() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE previous jsonb; current_data jsonb; previous_ordinal bigint; purchase_row webos_inventory.replenishment;
+    new_order jsonb; previous_order jsonb; quantity_delta numeric; entry jsonb; total numeric; exact_revision bigint;
+BEGIN
+    IF NEW.codec IS DISTINCT FROM 'inventory/1-json-1' OR NOT EXISTS (
+        SELECT FROM webos_inventory.replenishment r JOIN webos_exchange.file_revision f ON f.revision=r.order_revision
+        WHERE (f.owner_subject,f.item)=(NEW.subject,NEW.id)) THEN RETURN NEW; END IF;
+    SELECT max(ordinal) INTO previous_ordinal FROM webos_files.revision
+        WHERE (subject,id)=(NEW.subject,NEW.id) AND ordinal<NEW.ordinal;
+    previous:=webos_inventory.read_native(NEW.subject,NEW.id,previous_ordinal)#>'{backup,data}';
+    current_data:=webos_inventory.read_native(NEW.subject,NEW.id,NEW.ordinal)#>'{backup,data}';
+
+    FOR purchase_row IN SELECT r.* FROM webos_inventory.replenishment r
+        JOIN webos_exchange.file_revision f ON f.revision=r.order_revision WHERE (f.owner_subject,f.item)=(NEW.subject,NEW.id)
+    LOOP
+        SELECT o INTO STRICT new_order FROM jsonb_array_elements(current_data->'orders') o WHERE o->>'id'=purchase_row.id::text;
+        SELECT o INTO STRICT previous_order FROM jsonb_array_elements(previous->'orders') o WHERE o->>'id'=purchase_row.id::text;
+        quantity_delta:=coalesce((new_order#>>'{lines,0,received}')::numeric,0)
+            -coalesce((previous_order#>>'{lines,0,received}')::numeric,0);
+        IF quantity_delta=0 THEN CONTINUE; END IF;
+        IF quantity_delta<0 OR (new_order#>>'{lines,0,received}')::numeric>purchase_row.ordered_qty
+           OR quantity_delta<>round(quantity_delta,CASE WHEN purchase_row.forecast->>'unit'='each' THEN 0 ELSE 3 END)
+           OR previous_order->>'status' NOT IN ('ordered','partial') THEN
+            RAISE EXCEPTION 'Receive only the outstanding quantity on the original purchase order' USING ERRCODE='WF409'; END IF;
+        IF NOT EXISTS(SELECT FROM webos_inventory.replenishment_confirmation c WHERE c.purchase=purchase_row.id) THEN
+            RAISE EXCEPTION 'Wait for the supplier to confirm this purchase order before receiving it' USING ERRCODE='WF409'; END IF;
+        IF NEW.actor IS NULL OR NEW.accepted_at IS NULL THEN
+            RAISE EXCEPTION 'A signed receiver must accept the delivery' USING ERRCODE='42501'; END IF;
+
+        exact_revision:=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal);
+        total:=0;
+        FOR entry IN SELECT e FROM webos_inventory.replenish_receiving_entries(current_data,purchase_row.id) e
+            WHERE NOT EXISTS(SELECT FROM webos_inventory.replenish_receiving_entries(previous,purchase_row.id) old
+                              WHERE old->>'id'=e->>'id')
+        LOOP
+            IF (entry->>'kind',entry->>'productId',entry->>'locationId',entry->>'unit',entry->>'note') IS DISTINCT FROM
+                ('add',purchase_row.forecast->>'product',purchase_row.forecast->>'location',purchase_row.forecast->>'unit',new_order->>'reference')
+                OR jsonb_typeof(entry->'delta') IS DISTINCT FROM 'number' OR (entry->>'delta')::numeric<=0 THEN
+                RAISE EXCEPTION 'Use the receiving action for the ordered product and destination' USING ERRCODE='WF409'; END IF;
+            total:=total+(entry->>'delta')::numeric;
+            INSERT INTO webos_inventory.replenishment_receipt VALUES(purchase_row.id,entry->>'id',exact_revision,
+                NEW.actor,NEW.accepted_at,(entry->>'delta')::numeric);
+        END LOOP;
+        IF total<>quantity_delta THEN
+            RAISE EXCEPTION 'The new stock receipts must match the change on the purchase order' USING ERRCODE='WF409'; END IF;
+    END LOOP;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER zz_inventory_replenishment_receipts AFTER INSERT ON webos_files.revision
+FOR EACH ROW EXECUTE FUNCTION webos_inventory.replenish_record_receipts();
+
+CREATE OR REPLACE FUNCTION webos_inventory.replenish_purchase(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_inventory.replenish_actor('read'); r webos_inventory.replenishment; history jsonb;
+    origin webos_exchange.file_revision; latest bigint; order_row jsonb; got numeric;
+BEGIN
+    r:=webos_inventory.replenish_access(target,who);
+    SELECT * INTO STRICT origin FROM webos_exchange.file_revision WHERE revision=r.order_revision;
+    SELECT max(ordinal) INTO latest FROM webos_files.revision WHERE (subject,id)=(origin.owner_subject,origin.item);
+    SELECT o INTO order_row FROM jsonb_array_elements(
+        webos_inventory.read_native(origin.owner_subject,origin.item,latest)#>'{backup,data,orders}') o WHERE o->>'id'=target::text;
+    got:=coalesce((order_row#>>'{lines,0,received}')::numeric,0);
+    SELECT coalesce(jsonb_agg(jsonb_build_object('reference',rr.activity,'receivedAt',rr.accepted_at,
+        'quantity',trim_scale(rr.quantity)::text,'amount',trim_scale(round(rr.quantity*r.price,2))::text,
+        'stockroomRevision',CASE WHEN who=r.buyer THEN f.item::text||'.'||f.ordinal END)
+        ORDER BY rr.accepted_at,rr.activity),'[]') INTO history
+    FROM webos_inventory.replenishment_receipt rr JOIN webos_exchange.file_revision f ON f.revision=rr.edition
+    WHERE rr.purchase=r.id;
+    RETURN (SELECT jsonb_build_object('id',r.id,'businessName',b.name,'terms',webos_inventory.replenish_terms(r.forecast,r.id,r.ordered_qty,r.price),
+        'digest',r.quote_sha,'buyer',who=r.buyer,'document',r.offer,'delivered',received.offer IS NOT NULL,
+        'confirmedAt',c.confirmed_at,'signedBy',a.username,'forecast',CASE WHEN who=r.buyer THEN r.forecast END,
+        'stockroomRevision',CASE WHEN who=r.buyer THEN origin.item::text||'.'||origin.ordinal END,
+        'buyerNote',CASE WHEN who=r.buyer THEN r.status_note END,'receipts',history,'received',trim_scale(got)::text,
+        'remaining',CASE WHEN order_row->>'status' IN ('ordered','partial') THEN trim_scale(greatest(0,r.ordered_qty-got))::text ELSE '0' END,
+        'stockOrderStatus',order_row->>'status')
+        FROM webos_teams.business b LEFT JOIN webos_exchange.acceptance received ON received.offer=r.offer
+        LEFT JOIN webos_inventory.replenishment_confirmation c ON c.purchase=r.id
+        LEFT JOIN webos_identity.account a ON a.subject=c.signed_by WHERE b.id=r.business);
+END $$;
+
+REVOKE ALL ON FUNCTION webos_inventory.replenish_receiving_entries(jsonb,uuid),
+    webos_inventory.replenish_record_receipts() FROM PUBLIC;
+
+COMMIT;

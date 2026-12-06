@@ -37,6 +37,7 @@ export function openReceiveForm(orderId, { onSaved } = {}) {
     const counted = isCountUnit(product.unit);
     const input = el('input.input.order-qty', {
       type: 'number', min: 0,
+      ...(order.addressed ? { max: remaining } : {}),
       step: counted ? 1 : 'any',
       inputmode: counted ? 'numeric' : 'decimal',
       value: String(remaining),

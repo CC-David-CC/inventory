@@ -2321,6 +2321,9 @@ class Store extends EventTarget {
       const p = this.productById(line.productId);
       const qty = roundQty(wanted.get(line.productId) ?? 0, p?.unit);
       if (!p || !qty) continue;
+      if (order.addressed && (qty < 0 || qty > lineRemaining(line))) {
+        throw new Error('Receive no more than the quantity outstanding on this purchase order.');
+      }
       const totalBefore = Number(p.quantity) || 0;
       line.received = round3((Number(line.received) || 0) + qty);
       const loc = locationId === undefined ? defaultLocationId(p) : (locationId || UNASSIGNED);
@@ -2354,6 +2357,7 @@ class Store extends EventTarget {
         locationId: loc || null,
         locationName: this.locationName(loc),
         note: order.reference,
+        ...(order.addressed ? { purchaseOrder: order.id } : {}),
         ...(paid !== null ? { cost: paid } : {}),
       });
       received++;

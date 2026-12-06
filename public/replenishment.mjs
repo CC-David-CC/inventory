@@ -242,6 +242,16 @@ export function installReplenishment(studio, host, context, signal) {
         return 'Supplier confirmation recorded.';
       }));
       else body.append(node('p','Awaiting supplier confirmation'));
+      if (order.received !== undefined) {
+        body.append(facts([['Received',order.received+' '+t.unit],['Still on order',order.remaining+' '+t.unit]]));
+      }
+      if (order.receipts?.length) {
+        const receipts = node('ul');
+        for (const receipt of order.receipts) {
+          receipts.append(node('li',`${receipt.quantity} ${t.unit} · ${amount(receipt.amount,t.currency)} · ${receipt.reference}`));
+        }
+        body.append(node('h4','Accepted stock receipts'),receipts);
+      }
       if (order.forecast) body.append(node('h4','Forecast used for this order'),node('p',order.buyerNote),
         forecastFacts(order.forecast),showEvidence(order.forecast));
     }
