@@ -73,7 +73,8 @@ export function installBranchTransfers(studio, context, signal, commands) {
   function open() {
     if (signal.aborted || !context.valid() || studio.element.querySelector('dialog[open]')) return;
     const dialog = node('dialog'), header = node('header'), top = node('div'), body = node('section'), status = node('p');
-    dialog.className = 'binary-studio-staff';
+    dialog.className = 'binary-studio-staff inventory-transfers';
+    body.addEventListener('input', () => { status.textContent = ''; });
     dialog.setAttribute('aria-label', title);
     status.setAttribute('role', 'status');
     const close = node('button', 'Close');
@@ -92,18 +93,30 @@ export function installBranchTransfers(studio, context, signal, commands) {
       if (!signal.aborted) launch.focus();
     }, {once:true});
 
+    let query = '';
+    let focusAfterRun;
     async function run(action) {
       if (!dialog.open || body.inert || signal.aborted || !context.valid()) return;
       status.textContent = '';
       body.inert = true;
       try { await action(); }
       catch (error) { if (dialog.open) status.textContent = error.message; }
-      finally { body.inert = false; }
+      finally {
+        body.inert = false;
+        if (dialog.open && focusAfterRun?.isConnected) {
+          focusAfterRun.focus({preventScroll:true});
+          dialog.scrollTop = 0;
+        }
+        focusAfterRun = null;
+      }
     }
 
-    function request(operation, fields, resource) {
+    async function request(operation, fields, resource) {
       if (!dialog.open || signal.aborted || !context.valid()) throw new DOMException('Branch transfers closed.', 'AbortError');
-      return context.files.request(operation, {resource, ...fields});
+      const result = await context.files.request(operation, {resource, ...fields});
+      check();
+      if (!dialog.open) throw new DOMException('Branch transfers closed.', 'AbortError');
+      return result;
     }
     const call = (operation, fields = {}) => request('branch-transfer-' + operation, fields, 'inventory');
 
@@ -140,6 +153,8 @@ export function installBranchTransfers(studio, context, signal, commands) {
       }
       const search = node('input'), count = node('p');
       search.type = 'search';
+      search.maxLength = 120;
+      search.value = query;
       search.placeholder = 'Branch, owner, reference or status';
       count.setAttribute('role', 'status');
       body.append(field('Find a transfer', search), count);
@@ -153,7 +168,8 @@ export function installBranchTransfers(studio, context, signal, commands) {
         return {card, row};
       });
       function filter() {
-        const words = search.value.toLowerCase().trim().split(/\s+/);
+        query = search.value;
+        const words = query.toLowerCase().trim().split(/\s+/);
         let matches = 0;
         for (const {card, row} of cards) {
           card.hidden = !matchesTransfer(row, words);
@@ -189,6 +205,8 @@ export function installBranchTransfers(studio, context, signal, commands) {
       const sender = select(workers, row => row.name), carrier = select(carriers, row => row.name);
       const receiver = select(workers, row => row.name), list = node('div');
       const transfer = crypto.randomUUID();
+      const availability = node('p');
+      availability.setAttribute('role', 'status');
       const controls = [];
       let itemNumber = 0;
       const available = () => products.filter(row => Number(row.stock[locations[origin.value]?.id]) > 0);
@@ -202,7 +220,11 @@ export function installBranchTransfers(studio, context, signal, commands) {
         const quantity = node('input');
         quantity.type = 'number';
         quantity.required = true;
-        const row = node('div');
+        const row = node('div'), stock = node('small');
+        row.className = 'inventory-line';
+        stock.id = 'available-' + transfer + '-' + index;
+        stock.setAttribute('role', 'status');
+        quantity.setAttribute('aria-describedby', stock.id);
         const control = {item, quantity, choices};
         const remove = button('Remove item ' + index, () => {
           controls.splice(controls.indexOf(control), 1);
@@ -214,10 +236,12 @@ export function installBranchTransfers(studio, context, signal, commands) {
           const product = choices[item.value];
           quantity.min = quantity.step = product?.unit === 'each' ? '1' : '.001';
           quantity.max = product?.stock[locations[origin.value].id] ?? '';
-          quantity.placeholder = product ? quantity.max + ' ' + product.unit + ' available' : '';
+          quantity.value = '';
+          stock.textContent = product ? quantity.max + ' ' + product.unit + ' available' : '';
+          quantity.placeholder = stock.textContent;
         };
         item.onchange();
-        row.append(field('Stock item ' + index, item), field('Quantity ' + index, quantity), remove);
+        row.append(field('Stock item ' + index, item), field('Quantity ' + index, quantity), stock, remove);
         list.append(row);
         controls.push(control);
         add.disabled = controls.length >= Math.min(100, choices.length);
@@ -228,22 +252,44 @@ export function installBranchTransfers(studio, context, signal, commands) {
         itemNumber = 0;
         list.replaceChildren();
         add.disabled = !available().length;
+        availability.textContent = origin.value && add.disabled ? 'No stock at this branch. Choose a different sending branch.' : '';
         if (!add.disabled) addItem();
       };
-      const planning = form('Save transfer plan', [field('Sending branch', origin), field('Receiving branch', destination),
+      const planning = form('Review transfer plan', [field('Sending branch', origin), field('Receiving branch', destination),
         field('Sending storekeeper', sender), field('Fleet operator', carrier), field('Receiving storekeeper', receiver),
-        list, add], async () => {
-        if (origin.value === destination.value) throw Error('Choose different sending and receiving branches.');
+        availability, list, add], () => {
+        const from = locations[origin.value], to = locations[destination.value];
+        if (from.name === to.name || from.id === to.id) throw Error('Choose different sending and receiving branches.');
         if (sender.value === receiver.value) throw Error('Choose a separate receiving storekeeper.');
         if (!controls.length) throw Error('Choose stock available at the sending branch.');
         const lines = controls.map(({item, quantity, choices}) =>
           ({product:choices[item.value].id, quantity:Number(quantity.value)}));
         if (new Set(lines.map(row => row.product)).size !== lines.length) throw Error('Choose each stock item once.');
-        show(await call('plan', {...source, transfer, origin:locations[origin.value].id,
-          destination:locations[destination.value].id, sender:workers[sender.value].id,
-          carrier:carriers[carrier.value].id, receiver:workers[receiver.value].id, lines}));
+        const sending = workers[sender.value], driving = carriers[carrier.value], receiving = workers[receiver.value];
+        const fields = {...source, transfer, origin:from.id, destination:to.id,
+          sender:sending.id, carrier:driving.id, receiver:receiving.id, lines};
+        const items = controls.map(({item, choices, quantity}) => ({...choices[item.value], quantity:quantity.value}));
+        review('Transfer plan', 'Save transfer plan', 'Saving the plan does not move stock.',
+          [['Route', from.name + ' → ' + to.name], ['Sending storekeeper', sending.name],
+            ['Fleet operator', driving.name], ['Receiving storekeeper', receiving.name]], items,
+          async () => show(await call('plan', fields)), 'Edit transfer plan');
       });
       body.append(planning);
+    }
+
+    function review(heading, label, explanation, details, lines, commit, backLabel = 'Back to transfer') {
+      const previous = [...body.children];
+      const list = node('ul');
+      for (const line of lines) list.append(node('li', line.name + ' · ' + line.sku + ' · ' + line.quantity + ' ' + line.unit));
+      const goBack = button(backLabel, () => {
+        body.replaceChildren(...previous);
+        focusAfterRun = body.querySelector('select, input') ?? body.querySelector('button');
+      });
+      const actions = node('div');
+      actions.className = 'staff-preview';
+      actions.append(goBack, button(label, commit));
+      body.replaceChildren(node('h3', heading), node('p', explanation), facts(details), list, actions);
+      focusAfterRun = goBack;
     }
 
     function show(data) {
@@ -253,8 +299,10 @@ export function installBranchTransfers(studio, context, signal, commands) {
       const timeline = [['dispatchedAt', 'Dispatched'], ['departureTime', 'Fleet departure'],
         ['deliveryTime', 'Fleet delivery'], ['receivedAt', 'Received']];
       body.replaceChildren(back(), node('h3', route), node('p', states[data.state]),
-        facts([['Transfer reference', data.reference], ['Business owner', data.owner],
-          ['Sending storekeeper', data.workers.sender], ['Fleet operator', data.workers.carrier],
+        facts([['Transfer reference', data.reference], ['Business owner', data.owner]]));
+      const history = node('details');
+      history.append(node('summary', 'Assignments and signed revisions'),
+        facts([['Sending storekeeper', data.workers.sender], ['Fleet operator', data.workers.carrier],
           ['Receiving storekeeper', data.workers.receiver],
           ...timeline.filter(([key]) => data[key]).map(([key, label]) => [label,
             new Date(data[key]).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'medium'})]),
@@ -268,19 +316,33 @@ export function installBranchTransfers(studio, context, signal, commands) {
         list.append(item);
       }
       body.append(list);
+      const pending = {
+        planned: ['sender', 'sign dispatch'], dispatched: ['carrier', 'link Fleet departure'],
+        en_route: ['carrier', 'link Fleet delivery'], at_destination: ['receiver', 'sign the branch receipt'],
+      }[data.state];
+      if (pending && !data.roles.includes(pending[0])) {
+        body.append(node('p', 'Waiting for ' + data.workers[pending[0]] + ' to ' + pending[1] + '.'));
+      }
+      focusAfterRun = body.querySelector('button');
+      const action = (label, operation, confirmation, explanation) => {
+        body.append(button(label, () => review(label, confirmation, explanation,
+          [['Transfer', data.reference], ['Business', data.owner], ['Route', route]], data.lines,
+          async () => show(await call(operation, {transfer})))));
+      };
       if (data.state === 'planned' && data.roles.includes('sender')) {
-        body.append(button('Sign dispatch', async () => show(await call('dispatch', {transfer}))));
+        action('Sign dispatch', 'dispatch', 'Confirm dispatch', 'Move these items out of ' + data.origin + ' and mark them in transit.');
       }
       if (data.state === 'planned' && data.roles.includes('manager')) {
-        body.append(button('Cancel transfer plan', async () => show(await call('cancel', {transfer}))));
+        action('Cancel transfer plan', 'cancel', 'Confirm cancellation', 'Cancel this plan before dispatch. Stock will stay at ' + data.origin + '.');
       }
       if (data.roles.includes('carrier') && ['dispatched', 'en_route'].includes(data.state)) {
         const phase = data.state === 'dispatched' ? 'departed' : 'delivered';
         body.append(button(phase === 'departed' ? 'Link Fleet departure' : 'Link Fleet delivery', () => link(data, phase)));
       }
       if (data.state === 'at_destination' && data.roles.includes('receiver')) {
-        body.append(button('Sign branch receipt', async () => show(await call('receive', {transfer}))));
+        action('Sign branch receipt', 'receive', 'Confirm receipt', 'Confirm these items arrived and add them to stock at ' + data.destination + '.');
       }
+      body.append(history);
     }
 
     async function link(data, phase) {

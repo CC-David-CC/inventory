@@ -14,3 +14,26 @@
 .inventory-tool-picker input { box-sizing: border-box; width: 100%; padding: .5rem; }
 .inventory-tool-picker > div { display: grid; gap: .35rem; margin-top: .6rem; }
 .inventory-tool-picker > div button { width: 100%; text-align: start; padding-inline: .7rem; }
+
+.inventory-transfers .inventory-line {
+  display: grid;
+  gap: .45rem;
+  padding-block: .75rem;
+  border-block-start: 1px solid currentColor;
+}
+.inventory-transfers .inventory-line button { justify-self: start; }
+.inventory-transfers details { margin-top: .8rem; }
+.inventory-transfers summary { padding-block: .75rem; cursor: pointer; }
+.inventory-transfers p:empty { display: none; }
+.inventory-transfers .staff-preview { display: flex; gap: .5rem; flex-wrap: wrap; }
+.inventory-transfers.binary-studio-staff .staff-preview button { margin: 0; }
+@media (width <= 760px), (pointer: coarse) {
+  .inventory-transfers.binary-studio-staff :is(button, input, select) {
+    min-height: 44px;
+    font: inherit;
+    font-size: 1rem;
+  }
+  .inventory-transfers.binary-studio-staff dl { grid-template-columns: minmax(0, 1fr); gap: .2rem; }
+  .inventory-transfers.binary-studio-staff dd { margin-bottom: .4rem; text-align: start; font-weight: 600; }
+  .inventory-transfers .staff-preview button { flex: auto; }
+}
