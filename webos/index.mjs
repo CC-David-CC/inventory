@@ -58,6 +58,82 @@ export function mount(host) {
     }
   }).catch(error => {
     if (!controller.signal.aborted && ![403,404].includes(error.status)) console.warn('Stock posting unavailable.',error.message);
+  }).finally(() => {
+    if (!controller.signal.aborted) compactTools(view.element,controller.signal);
   });
   return view;
+}
+
+// Keep the native actions, including the access checks and disabled state on each one.
+function compactTools(element, signal) {
+  const toolbar = element.querySelector('.binary-studio-tools');
+  const actions = Array.from(toolbar.children);
+  const keep = new Set(['New','Open','Save','Branch transfers']);
+  const extra = actions.filter(item => !keep.has(item.textContent.trim()));
+  if (!extra.some(item => !item.hidden)) return;
+
+  const open = document.createElement('button'), dialog = document.createElement('dialog');
+  const heading = document.createElement('h2'), close = document.createElement('button');
+  const search = document.createElement('input'), list = document.createElement('div');
+  const empty = document.createElement('p');
+  open.type = close.type = 'button';
+  open.textContent = 'More tools';
+  open.setAttribute('aria-haspopup','dialog');
+  dialog.className = 'inventory-tool-picker';
+  dialog.setAttribute('aria-label','Inventory tools');
+  heading.textContent = 'Inventory tools';
+  close.textContent = 'Close';
+  search.type = 'search';
+  search.setAttribute('aria-label','Find an Inventory tool');
+  search.placeholder = 'Find a tool';
+  empty.textContent = 'No matching tools. Clear the search to see all tools.';
+  empty.setAttribute('role','status');
+  dialog.append(close,heading,search,list,empty);
+  const styles = document.createElement('link');
+  styles.rel = 'stylesheet';
+  styles.href = new URL('./inventory-tools.css',import.meta.url);
+  element.append(styles,dialog);
+  const slots = extra.map(() => document.createElement('div'));
+  list.append(...slots);
+
+  function filter() {
+    const terms = search.value.toLowerCase().trim().split(/\s+/);
+    slots.forEach((slot,i) => {
+      const text = extra[i].textContent.toLowerCase();
+      slot.hidden = extra[i].hidden || !terms.every(term => text.includes(term));
+    });
+    empty.hidden = slots.some(slot => !slot.hidden);
+  }
+  search.oninput = filter;
+  open.onclick = () => {
+    search.value = '';
+    filter();
+    dialog.showModal();
+    search.focus();
+  };
+  close.onclick = () => dialog.close();
+  // Some workflows open a second dialog and require the first one to be closed.
+  list.addEventListener('click', event => {
+    if (event.target.closest('button:enabled, a')) dialog.close();
+  }, {capture:true,signal});
+
+  let compact = false;
+  const resize = new ResizeObserver(([entry]) => {
+    const narrow = entry.contentRect.width <= 760;
+    if (compact === narrow || signal.aborted) return;
+    compact = narrow;
+    if (narrow) {
+      extra.forEach((item,i) => slots[i].append(item));
+      toolbar.append(open);
+    } else {
+      if (dialog.open) dialog.close();
+      open.remove();
+      toolbar.append(...actions);
+    }
+  });
+  signal.addEventListener('abort', () => {
+    resize.disconnect();
+    if (dialog.open) dialog.close();
+  }, {once:true});
+  resize.observe(element);
 }

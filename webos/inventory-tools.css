@@ -1,0 +1,16 @@
+/* Inventory windows can be narrow even on a large desktop. */
+.inventory-tool-picker {
+  width: min(28rem, calc(100vw - 2rem));
+  max-height: min(80dvh, 36rem);
+  box-sizing: border-box;
+  border: 1px solid currentColor;
+  border-radius: .55rem;
+  font: inherit;
+}
+.inventory-tool-picker::backdrop { background: #0007; }
+.inventory-tool-picker h2 { font-size: 1.15rem; margin: .45rem 0 1rem; }
+.inventory-tool-picker > button { float: right; }
+.inventory-tool-picker :is(button,input) { min-height: 2.75rem; font: inherit; }
+.inventory-tool-picker input { box-sizing: border-box; width: 100%; padding: .5rem; }
+.inventory-tool-picker > div { display: grid; gap: .35rem; margin-top: .6rem; }
+.inventory-tool-picker > div button { width: 100%; text-align: start; padding-inline: .7rem; }
