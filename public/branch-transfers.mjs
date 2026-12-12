@@ -99,14 +99,38 @@ export function installBranchTransfers(studio, context, signal) {
       const data = await call('list');
       body.replaceChildren();
       if (data.businesses.length) body.append(button('Plan a branch transfer', () => chooseBusiness(data.businesses)));
-      if (!data.transfers.length) body.append(node('p', 'No branch transfers.'));
-      for (const row of data.transfers) {
+      if (!data.transfers.length) {
+        body.append(node('p', data.businesses.length
+          ? 'No transfers yet. Save a stockroom with stock at two branches, then choose Plan a branch transfer.'
+          : 'No transfers are visible to you. Ask the business owner to assign you to a transfer.'));
+        return;
+      }
+      const search = node('input'), count = node('p');
+      search.type = 'search';
+      search.placeholder = 'Branch, owner, reference or status';
+      count.setAttribute('role', 'status');
+      body.append(field('Find a transfer', search), count);
+      const cards = data.transfers.map(row => {
         const card = node('article');
+        const state = states[row.state] ?? row.state;
         card.append(node('h3', row.origin + ' → ' + row.destination),
-          node('p', row.reference + ' · ' + row.owner + ' · ' + states[row.state]),
+          node('p', row.reference + ' · ' + row.owner + ' · ' + state),
           button('Open transfer', async () => show(await call('details', {transfer:row.id}))));
         body.append(card);
+        const terms = [row.origin, row.destination, row.reference, row.owner, state, row.state];
+        return {card, text: terms.join(' ').toLowerCase()};
+      });
+      function filter() {
+        const words = search.value.toLowerCase().trim().split(/\s+/);
+        let matches = 0;
+        for (const {card, text} of cards) {
+          card.hidden = !words.every(word => text.includes(word));
+          if (!card.hidden) matches++;
+        }
+        count.textContent = matches ? matches + ' of ' + cards.length + ' shown' : 'No matches. Clear the search to see all transfers.';
       }
+      search.addEventListener('input', filter);
+      filter();
     }
 
     function chooseBusiness(businesses) {
