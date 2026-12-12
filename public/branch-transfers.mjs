@@ -32,7 +32,39 @@ function facts(rows) {
   return list;
 }
 
-export function installBranchTransfers(studio, context, signal) {
+function matchesTransfer(row, words) {
+  const terms = [row.origin, row.destination, row.reference, row.owner, states[row.state], row.state];
+  const text = terms.join(' ').toLowerCase();
+  return words.every(word => text.includes(word));
+}
+
+export function installBranchTransfers(studio, context, signal, commands) {
+  const check = () => {
+    if (signal.aborted || !context.valid()) throw new DOMException('Stockroom closed.', 'AbortError');
+  };
+  async function listTransfers() {
+    check();
+    const result = await context.files.request('branch-transfer-list', {resource:'inventory'});
+    check();
+    return result;
+  }
+  if (commands && !signal.aborted) {
+    const off = commands.register({
+      id:'find-transfers', description:'Find up to 20 visible branch transfers by branch, reference, owner or status.',
+      parameters:{query:'One or more search words, up to 120 characters'}
+    }, async args => {
+      if (!args || typeof args.query !== 'string' || !args.query.trim() || args.query.length > 120 ||
+          Object.keys(args).some(k => k !== 'query')) throw TypeError('Provide only a transfer query.');
+      const words = args.query.toLowerCase().trim().split(/\s+/);
+      const list = await listTransfers();
+      const matches = list.transfers.filter(row => matchesTransfer(row, words));
+      return {total:matches.length, transfers:matches.slice(0,20).map(row => ({
+        reference:row.reference, origin:row.origin, destination:row.destination, owner:row.owner,
+        status:states[row.state] ?? row.state
+      }))};
+    });
+    signal.addEventListener('abort', off, {once:true});
+  }
   const launch = node('button', title);
   launch.type = 'button';
   studio.element.querySelector('.binary-studio-tools').append(launch);
@@ -96,7 +128,8 @@ export function installBranchTransfers(studio, context, signal) {
     const back = () => button('All transfers', directory);
 
     async function directory() {
-      const data = await call('list');
+      const data = await listTransfers();
+      if (!dialog.open) return;
       body.replaceChildren();
       if (data.businesses.length) body.append(button('Plan a branch transfer', () => chooseBusiness(data.businesses)));
       if (!data.transfers.length) {
@@ -117,14 +150,13 @@ export function installBranchTransfers(studio, context, signal) {
           node('p', row.reference + ' · ' + row.owner + ' · ' + state),
           button('Open transfer', async () => show(await call('details', {transfer:row.id}))));
         body.append(card);
-        const terms = [row.origin, row.destination, row.reference, row.owner, state, row.state];
-        return {card, text: terms.join(' ').toLowerCase()};
+        return {card, row};
       });
       function filter() {
         const words = search.value.toLowerCase().trim().split(/\s+/);
         let matches = 0;
-        for (const {card, text} of cards) {
-          card.hidden = !words.every(word => text.includes(word));
+        for (const {card, row} of cards) {
+          card.hidden = !matchesTransfer(row, words);
           if (!card.hidden) matches++;
         }
         count.textContent = matches ? matches + ' of ' + cards.length + ' shown' : 'No matches. Clear the search to see all transfers.';

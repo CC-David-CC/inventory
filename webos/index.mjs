@@ -53,7 +53,7 @@ export function mount(host) {
       installWholesaleOrders(view,host,context,controller.signal);
       installRetailOrders(view,host,context,controller.signal);
       installCountApprovals(view,context,controller.signal);
-      installBranchTransfers(view,context,controller.signal);
+      installBranchTransfers(view,context,controller.signal,host.commands);
       installVanStock(view,context,controller.signal,false);
     }
   }).catch(error => {
